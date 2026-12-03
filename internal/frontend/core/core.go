@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 
@@ -275,7 +276,7 @@ func (c *Core) parseModel(inputs []sourceInput, mode diag.ConformanceMode) (stri
 		batch := &passes.Batch{Documents: names, Gathers: passes.NewGathers()}
 		passes.PrepareBatch(index, batch)
 		for i, document := range documents {
-			document.diagnostics, _ = passes.AnalyzeInBatch(inputs[i].name, inputs[i].kind,
+			document.diagnostics, _, _ = passes.AnalyzeInBatch(inputs[i].name, inputs[i].kind,
 				document.root, document.diagnostics, index, passes.Options{Conformance: mode}, batch)
 			document.diagnostics = passes.WithoutLints(document.diagnostics, nil, nil)
 		}
@@ -509,6 +510,10 @@ func attributeValue(value *symbolfacts.Value) *JValue {
 	case semantics.ValBool:
 		return &JValue{BoolValue: ptr(value.Const.Bool)}
 	case semantics.ValInfinity:
+		// The infinity arm is `*` alone; `-*` goes as the double it is.
+		if value.Const.IsNegativeInfinity() {
+			return &JValue{RealValue: ptr(F64(math.Inf(-1)))}
+		}
 		return &JValue{Infinity: ptr(true)}
 	default:
 		return &JValue{Null: ptr("unsupported const kind")}

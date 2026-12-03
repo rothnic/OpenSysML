@@ -63,6 +63,9 @@ var impliedRelationshipMetaclasses = map[string]bool{
 	mUnioning:             true,
 	mIntersecting:         true,
 	mDifferencing:         true,
+	mDisjoining:           true,
+	mFeatureInverting:     true,
+	mTypeFeaturing:        true,
 	mAnnotation:           true,
 }
 
@@ -87,6 +90,9 @@ var derivedSatelliteMetaclasses = map[string]bool{
 	mUnioning:                 true,
 	mIntersecting:             true,
 	mDifferencing:             true,
+	mDisjoining:               true,
+	mFeatureInverting:         true,
+	mTypeFeaturing:            true,
 	mPortConjugation:          true,
 	mConjugatedPortDefinition: true,
 	mMultiplicityRange:        true,
@@ -103,6 +109,7 @@ var relationshipSourceEnds = []string{
 	pReferencingFeature, pSpecific, pSource, pOwningFeature, "owningClassifier",
 	pOwningType, pOwningRelatedElement,
 	"crossingFeature", "typeUnioned", "typeIntersected", "typeDifferenced",
+	"typeDisjoined", "featureInverted", "featureOfType",
 }
 
 // relationshipTargetEnds are the properties naming the relationship's target.
@@ -110,6 +117,7 @@ var relationshipTargetEnds = []string{
 	"type", "superclassifier", pSubsettedFeature, pReferencedFeature,
 	"redefinedFeature", pGeneral, pTarget,
 	"crossedFeature", "unioningType", "intersectingType", "differencingType",
+	"disjoiningType", "invertingFeature", "featuringType",
 }
 
 // normativeImplied reports whether el is one of the materialized elements a
@@ -423,10 +431,22 @@ func (d *decoder) verifyCovered(owner *element) error {
 		missing = append(missing, value)
 	}
 	sort.Strings(missing)
+	for i, value := range missing {
+		missing[i] = d.statedLabel(value)
+	}
 	return &UnsupportedError{
 		What: fmt.Sprintf("the collapsed properties of <%s>", owner.iri),
-		Note: fmt.Sprintf("they state <%s>, which no materialized relationship element carries, so writing them would assert a relationship the elements deny", strings.Join(missing, ">, <")),
+		Note: fmt.Sprintf("they state %s, which no materialized relationship element carries, so writing them would assert a relationship the elements deny", strings.Join(missing, ", ")),
 	}
+}
+
+// statedLabel names a stated target in a refusal: by its qualified name when it declares a
+// name, else by its IRI.
+func (d *decoder) statedLabel(iri string) string {
+	if el := d.byIRI[iri]; el != nil && el.qname != "" && len(d.declaredNamesOf(iri)) > 0 {
+		return el.qname
+	}
+	return "<" + iri + ">"
 }
 
 // verifyAnnotations is the converse half for an annotating element's Annotations: each
@@ -493,7 +513,7 @@ func (d *decoder) statedIRITargets(owner *element) map[ast.RelationshipKind]map[
 			continue
 		}
 		switch child.metaclass {
-		case mCrossSubsetting, mUnioning, mIntersecting, mDifferencing:
+		case mCrossSubsetting, mUnioning, mIntersecting, mDifferencing, mDisjoining, mFeatureInverting, mTypeFeaturing:
 			if kind := collapsedKindsOf[child.metaclass][0]; !slices.Contains(kinds, kind) {
 				kinds = append(kinds, kind)
 			}
@@ -534,6 +554,11 @@ func (d *decoder) coverTargets(child *element, stated map[ast.RelationshipKind]m
 // parameterMember: el is owned through a subject, actor or stakeholder membership, whose `in` is the default never
 // spelled out; a bare ParameterMembership or an ObjectiveMembership (a FeatureMembership) states a direction explicitly.
 func (d *decoder) parameterMember(el *element) bool {
+	if m, owned := d.owningMembership[el.iri]; owned && el.metaclass == usageMetaclass[ast.UsageAction] &&
+		d.metaclass(rdf.IRI(m.iri)) == mParameterMembership {
+		// A loop's written body (`loop action a { … }`) is its parameter.
+		return true
+	}
 	kind, ok := d.parameterMembershipKind(el)
 	return ok && kind != ast.UsageObjective
 }
@@ -584,7 +609,7 @@ func (d *decoder) verifyConjugated(el, parent *element) error {
 
 // verifySubjectParameter checks a satisfy's subject parameter: its value is a
 // FeatureReferenceExpression of one of the `by` targets the head states.
-func (d *decoder) verifySubjectParameter(el *element, parent *element, subjects []rdf.Term) error {
+func (d *decoder) verifySubjectParameter(el, parent *element, subjects []rdf.Term) error {
 	what := fmt.Sprintf("the subject parameter <%s>", el.iri)
 	iris := false
 	for _, subject := range subjects {

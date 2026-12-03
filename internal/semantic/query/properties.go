@@ -109,6 +109,13 @@ func (r *PropertyReader) Values(sym *symbols.Symbol, property string) ([]string,
 	case PropertyText:
 		texts, ok := r.semantics.RequirementTextsOf(sym)
 		return texts, ok && len(texts) > 0
+	case PropertyBoundSubject:
+		if r.semantics == nil {
+			return nil, false
+		}
+		if target, ok := r.semantics.BoundSubjectOf(sym); ok {
+			return presentValues(r.elementIdentity(target))
+		}
 	}
 	return nil, false
 }
@@ -159,8 +166,9 @@ func (r *PropertyReader) nameValues(sym *symbols.Symbol, property string) ([]str
 		}
 		return valueIfPresent(sym.Name, sym.Named())
 	case PropertyDeclaredName:
-		// A metadata body's `mission = …` declares no name: the Redefinition it implies names it.
-		if sym.EffectiveName() || declaresMemberNames(sym) ||
+		// A metadata body's `mission = …` declares no name: the Redefinition it implies names it. Nor does
+		// an implied conjugate: `~P` is the name its effectiveName() derives (SysML v2.1 8.3.12.2).
+		if sym.EffectiveName() || declaresMemberNames(sym) || sym.IsConjugatedPortDefinition() ||
 			(r.semantics != nil && r.semantics.RestatesMetadataBodyFeature(sym)) {
 			return nil, false
 		}

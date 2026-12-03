@@ -42,12 +42,7 @@ func (m *Model) implicitRelationshipsOf(owner *symbols.Symbol) []*symbols.Symbol
 		return out
 	}
 	if owner.Recorded() {
-		for ordinal, rel := range owner.Facts.Relationships {
-			if implicitRelationshipKind(rel.Kind) && !rel.Echo {
-				out = append(out, implicitRelationshipSymbol(owner, ordinal, rel.Kind, rel.Conjugated, nil))
-			}
-		}
-		return out
+		return recordedImplicitRelationships(owner)
 	}
 	ordinal := 0
 	rels := RelationshipsOf(owner)
@@ -74,8 +69,8 @@ func (m *Model) implicitRelationshipsOf(owner *symbols.Symbol) []*symbols.Symbol
 		})
 		ordinal++
 	}
-	// The type argument of `x @ T`, `x istype T` or `x as T` is an in parameter typed
-	// by T with no value (SysML.xtext TypeReferenceMember), as the conversion writes it.
+	// `x @ T` and `x istype T` type an in parameter with no value by T (SysML.xtext TypeReferenceMember);
+	// `x as T` and `all T` type the result by it (TypeResultMember), as the conversion writes both.
 	if target := m.typeArgumentType(owner); target != nil {
 		out = append(out, &symbols.Symbol{
 			Kind:     symbols.SymbolRelationship,
@@ -88,9 +83,9 @@ func (m *Model) implicitRelationshipsOf(owner *symbols.Symbol) []*symbols.Symbol
 		})
 		ordinal++
 	}
-	// A constructor's named argument feature redefines the feature of the
-	// instantiated type it names (KerML 8.3.4.8.3 ConstructorExpression).
-	if formal, named := m.constructorArgumentFormal(owner); named && formal != nil {
+	// A named argument's feature redefines the feature it names: of the instantiated type
+	// (KerML 8.3.4.8.3 ConstructorExpression) or of what is invoked (8.3.4.8.5).
+	for _, formal := range m.namedArgumentRedefinitions(owner) {
 		out = append(out, &symbols.Symbol{
 			Kind:     symbols.SymbolRelationship,
 			DocName:  owner.DocName,
@@ -102,16 +97,7 @@ func (m *Model) implicitRelationshipsOf(owner *symbols.Symbol) []*symbols.Symbol
 		})
 		ordinal++
 	}
-	// A connector end reference-subsets the feature it attaches to whether or
-	// not a clause of its own says so (SysML v2 8.2.2.13.1).
-	if end, ok := owner.Decl.(*ast.ConnectorEnd); ok {
-		if target := ImpliedEndReference(end); target != nil {
-			out = append(out, implicitRelationshipSymbol(owner, ordinal, ast.RelReferences, false, connectorEndAttachment(target)))
-		}
-	} else if target := MessageEndReference(owner); target != nil {
-		// A message's end is declared by the node naming the event it relates.
-		out = append(out, implicitRelationshipSymbol(owner, ordinal, ast.RelReferences, false, impliedRelationship(ast.RelReferences, target)))
-	}
+	out = withEndReference(owner, out, ordinal)
 	if target, stated := m.flowEndReference(owner); stated {
 		// A flow's end reference-subsets the feature before the last it names (SysML.xtext FlowEndMember).
 		out = append(out, &symbols.Symbol{
@@ -176,6 +162,32 @@ func (m *Model) implicitRelationshipsOf(owner *symbols.Symbol) []*symbols.Symbol
 	// the declaration rather than in a Relationships list.
 	if decl, ok := owner.Decl.(*ast.MultiplicityDecl); ok && decl.Subsets != nil {
 		out = append(out, implicitRelationshipSymbol(owner, ordinal, ast.RelSubsets, false, nil))
+	}
+	return out
+}
+
+// recordedImplicitRelationships is the implicit relationships a recorded symbol's facts hold.
+func recordedImplicitRelationships(owner *symbols.Symbol) []*symbols.Symbol {
+	var out []*symbols.Symbol
+	for ordinal, rel := range owner.Facts.Relationships {
+		if implicitRelationshipKind(rel.Kind) && !rel.Echo {
+			out = append(out, implicitRelationshipSymbol(owner, ordinal, rel.Kind, rel.Conjugated, nil))
+		}
+	}
+	return out
+}
+
+// withEndReference appends the reference subsetting an end implies, which takes no ordinal of its own.
+func withEndReference(owner *symbols.Symbol, out []*symbols.Symbol, ordinal int) []*symbols.Symbol {
+	// A connector end reference-subsets the feature it attaches to whether or
+	// not a clause of its own says so (SysML v2 8.2.2.13.1).
+	if end, ok := owner.Decl.(*ast.ConnectorEnd); ok {
+		if target := ImpliedEndReference(end); target != nil {
+			out = append(out, implicitRelationshipSymbol(owner, ordinal, ast.RelReferences, false, connectorEndAttachment(target)))
+		}
+	} else if target := MessageEndReference(owner); target != nil {
+		// A message's end is declared by the node naming the event it relates.
+		out = append(out, implicitRelationshipSymbol(owner, ordinal, ast.RelReferences, false, impliedRelationship(ast.RelReferences, target)))
 	}
 	return out
 }
@@ -269,6 +281,9 @@ func (m *Model) implicitMetaclassName(sym *symbols.Symbol) string {
 	case symbols.ImplicitMembership:
 		if IsFilterMembership(sym) {
 			return "ElementFilterMembership"
+		}
+		if rel.Implied {
+			return m.impliedMembershipMetaclassName(rel.Member)
 		}
 		return m.membershipMetaclassName(rel.Owner, rel.Member)
 	case symbols.ImplicitOwnedAnnotation, symbols.ImplicitAnnotatingRelationship:
@@ -440,7 +455,8 @@ func (m *Model) implicitRelationshipEnds(sym *symbols.Symbol) (src, tgt *symbols
 			break
 		}
 		return src, rel.Member, rel.Member != nil
-	case symbols.ImplicitMetadataBodyRedefinition, symbols.ImplicitTypeArgumentTyping, symbols.ImplicitParameterRedefinition:
+	case symbols.ImplicitMetadataBodyRedefinition, symbols.ImplicitTypeArgumentTyping, symbols.ImplicitParameterRedefinition,
+		symbols.ImplicitImplied:
 		return src, rel.Member, rel.Member != nil
 	}
 	if rel.Node != nil {
@@ -558,6 +574,13 @@ func (m *Model) implicitRelationshipElements(sym *symbols.Symbol, feature string
 	case "owningRelatedElement", "owner":
 		return source, true
 	case "ownedRelatedElement":
+		if sym.Implicit.Form == symbols.ImplicitImplied {
+			// An implied relationship owns the chain or snapshots feature held for it alone.
+			if tgt != nil && m.ImpliedRelationshipOwning(tgt) == sym {
+				return []*symbols.Symbol{tgt}, true
+			}
+			return empty, true
+		}
 		// The chaining feature a chain target denotes is owned through the
 		// relationship that targets it (KerML 8.3.3.3.9).
 		if chain := m.chainTargetFeature(sym); chain != nil {
@@ -568,7 +591,12 @@ func (m *Model) implicitRelationshipElements(sym *symbols.Symbol, feature string
 			return []*symbols.Symbol{tgt}, true
 		}
 		return empty, true
-	case "ownedElement", "ownedRelationship", "ownedAnnotation", "owningRelationship", "owningMembership",
+	case "ownedElement":
+		if tgt != nil && sym.Implicit.Form == symbols.ImplicitImplied && m.ImpliedRelationshipOwning(tgt) == sym {
+			return []*symbols.Symbol{tgt}, true
+		}
+		return empty, true
+	case "ownedRelationship", "ownedAnnotation", "owningRelationship", "owningMembership",
 		"owningNamespace", "documentation", "textualRepresentation":
 		return empty, true
 	case "owningType":
@@ -733,8 +761,10 @@ func (m *Model) implicitRelationshipValue(sym *symbols.Symbol, feature string) (
 	switch feature {
 	case "name", "declaredName", "shortName", "declaredShortName", "qualifiedName", "aliasIds":
 		return emptyValue(), true
-	case "isImplied", "isImpliedIncluded":
-		return boolValue(false), true
+	case "isImplied":
+		return boolValue(sym.Implicit.Implied), true
+	case "isImpliedIncluded":
+		return boolValue(m.includesImplied), true
 	case "isLibraryElement":
 		return m.reflectiveFeatureValue(sym.Implicit.Owner, feature)
 	}
@@ -774,9 +804,11 @@ func (m *Model) implicitRelationshipValues(sym *symbols.Symbol, feature string) 
 // reflected metaclass is one of kinds, in textual order.
 func (m *Model) ownedImplicitRelationships(sym *symbols.Symbol, kinds map[string]bool) []*symbols.Symbol {
 	var out []*symbols.Symbol
-	for _, rel := range m.ImplicitRelationships(sym) {
-		if kinds[m.implicitMetaclassName(rel)] {
-			out = append(out, rel)
+	for _, rels := range [][]*symbols.Symbol{m.ImplicitRelationships(sym), m.includedImpliedRelationships(sym)} {
+		for _, rel := range rels {
+			if kinds[m.implicitMetaclassName(rel)] {
+				out = append(out, rel)
+			}
 		}
 	}
 	return out
@@ -789,6 +821,7 @@ var (
 	crossSubsetting           = map[string]bool{"CrossSubsetting": true}
 	typeFeaturingMetaclass    = map[string]bool{"TypeFeaturing": true}
 	featureInvertingMetaclass = map[string]bool{"FeatureInverting": true}
+	featureChainingMetaclass  = map[string]bool{"FeatureChaining": true}
 	subclassificationKinds    = map[string]bool{"Subclassification": true}
 )
 
@@ -889,23 +922,22 @@ func writtenChainLength(chain *symbols.Symbol) int {
 	return n
 }
 
-// typeArgumentType is the type the type-argument parameter sym of a classification or
-// cast expression names (`x @ T`, `x as T`); nil for any other symbol or an unresolved name.
+// typeArgumentType is the type a classification or cast expression names (`x @ T`, `x as T`, `all T`)
+// when sym is the parameter it types: the type argument's `in`, or the result of a cast or extent.
 func (m *Model) typeArgumentType(sym *symbols.Symbol) *symbols.Symbol {
-	if sym == nil || sym.Expr == nil || sym.Expr.Role != symbols.ExpressionParameter || sym.Expr.Owner == nil {
+	if sym == nil || sym.Expr == nil || sym.Expr.Owner == nil {
 		return nil
 	}
 	expr := sym.Expr.Owner
-	_, typeArgument := ast.ExpressionOperands(expr.Decl)
-	if typeArgument < 0 || sym.Expr.Index != typeArgument {
-		return nil
-	}
 	var name *ast.QualifiedName
-	switch n := expr.Decl.(type) {
-	case *ast.OperatorExpr:
-		name = n.TypeRef
-	case *ast.CastExpr:
-		name = n.TargetType
+	switch sym.Expr.Role {
+	case symbols.ExpressionResult:
+		name = ast.ExpressionTypeResult(expr.Decl)
+	case symbols.ExpressionParameter:
+		_, typeArgument := ast.ExpressionOperands(expr.Decl)
+		if n, ok := expr.Decl.(*ast.OperatorExpr); ok && typeArgument >= 0 && sym.Expr.Index == typeArgument {
+			name = n.TypeRef
+		}
 	}
 	if name == nil {
 		return nil

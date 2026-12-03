@@ -3,11 +3,15 @@ package grpc
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"connectrpc.com/connect"
 	pb "github.com/Open-MBEE/OpenSysML/api/proto"
@@ -486,6 +490,9 @@ func newCapabilityAvailability(withheld []string) (capabilityAvailability, error
 		}
 		delete(available, capability)
 	}
+	for _, capability := range unlinkedCapabilities {
+		delete(available, capability)
+	}
 	return capabilityAvailability{available: available}, nil
 }
 
@@ -509,13 +516,17 @@ func (a capabilityAvailability) names() []string {
 
 // Capabilities returns the capability names this build of the service reports.
 func Capabilities() []string {
-	return append([]string(nil), capabilities...)
+	return slices.DeleteFunc(append([]string(nil), capabilities...), func(capability string) bool {
+		return slices.Contains(unlinkedCapabilities, capability)
+	})
 }
 
 // Service implements SysMLServiceServer
 type Service struct {
 	pb.UnimplementedSysMLServiceServer
 	cache *Cache
+	// fileRoot confines the files a request names (ConfineFilesTo); nil reads any path.
+	fileRoot *fileRoot
 	// libIndexes hands each model an overlay over the one standard library index
 	// the service holds: the library does not depend on the model, so no model
 	// pays for loading it, and no model keeps a copy of it.
@@ -555,6 +566,14 @@ type serviceOptions struct {
 	unavailable []string
 	serve       []string
 	records     *libs.Cache
+	fileRoot    string
+	confined    bool
+}
+
+// ConfineFilesTo has the service read a file a request names by path only under dir,
+// symbolic links followed; without it the service reads any path its privileges reach.
+func ConfineFilesTo(dir string) Option {
+	return func(o *serviceOptions) { o.fileRoot, o.confined = dir, true }
 }
 
 // WithRecordCache has the service read a parsed model's analysis from cache when one is
@@ -648,7 +667,16 @@ func newService(cacheSize int, version string, opts []Option) (*Service, error) 
 	if len(options.serve) == 0 {
 		availability.withhold(CapabilityEnginesExternal)
 	}
+	var confinedTo *fileRoot
+	if options.confined {
+		root, err := newFileRoot(options.fileRoot)
+		if err != nil {
+			return nil, err
+		}
+		confinedTo = root
+	}
 	return &Service{
+		fileRoot:       confinedTo,
 		cache:          cache,
 		libIndexes:     newLibraryBase(buildLibraryIndex),
 		lineages:       newLineages(maxLineages),
@@ -862,7 +890,7 @@ func (s *Service) ParseFile(ctx context.Context, req *pb.ParseFileRequest) (*pb.
 	case *pb.ParseFileRequest_Content:
 		input, err = inlineInput("<content>", req.Language, src.Content)
 	case *pb.ParseFileRequest_FilePath:
-		input, err = fileInput(src.FilePath)
+		input, err = s.fileInput(src.FilePath)
 	default:
 		return nil, statusError(connect.CodeInvalidArgument, "source must be file_path or content")
 	}
@@ -956,7 +984,7 @@ func (s *Service) documentInput(doc *pb.SourceDocument, position int) (sourceInp
 		}
 		return inlineInput(name, doc.Language, src.Content)
 	case *pb.SourceDocument_FilePath:
-		return fileInput(src.FilePath)
+		return s.fileInput(src.FilePath)
 	default:
 		return sourceInput{}, statusErrorf(connect.CodeInvalidArgument,
 			"document %d must carry file_path or content", position)
@@ -978,14 +1006,33 @@ func inlineInput(name, language, content string) (sourceInput, error) {
 	return sourceInput{name: name, language: language, content: content, kind: kind}, nil
 }
 
-// fileInput reads a document from the path the client named.
-func fileInput(path string) (sourceInput, error) {
-	// #nosec G304 -- the client names the model file it wants parsed; reading
-	// arbitrary paths is the service's purpose, and it runs with the caller's
-	// own privileges.
+// readNamedFile reads the file a request names by path: any path when the service
+// is not confined, and otherwise only one under the root it is confined to.
+func (s *Service) readNamedFile(path string) ([]byte, error) {
+	if s.fileRoot != nil {
+		return s.fileRoot.read(path)
+	}
+	// #nosec G304 -- reading the file the client names is the point of an unconfined service.
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return sourceInput{}, statusErrorf(connect.CodeNotFound, "file not found: %v", err)
+		return nil, statusErrorf(connect.CodeNotFound, msgFileNotFound, err)
+	}
+	return data, nil
+}
+
+// namedFilePath is the path readNamedFile reads for path, for what opens the file again.
+func (s *Service) namedFilePath(path string) string {
+	if s.fileRoot != nil {
+		return s.fileRoot.path(path)
+	}
+	return path
+}
+
+// fileInput reads a document from the path the client named.
+func (s *Service) fileInput(path string) (sourceInput, error) {
+	data, err := s.readNamedFile(path)
+	if err != nil {
+		return sourceInput{}, err
 	}
 	var warnings []string
 	text, converted, err := convert.ModelSource(path, data, func(message string) {
@@ -1035,20 +1082,20 @@ func (s *Service) parseModelKeeping(ctx context.Context, inputs []sourceInput, m
 	// different question in each mode, so one mode's diagnostics may not serve
 	// the other. Every field is length-delimited, so no document set can spell
 	// the key of another whose names or contents carry the delimiter.
-	var key strings.Builder
-	fmt.Fprintf(&key, "%s\x00%d", mode.String(), len(inputs))
+	key := newModelKey()
+	key.format("%s\x00%d", mode.String(), len(inputs))
 	for _, input := range inputs {
 		for _, field := range []string{input.name, input.language, input.content} {
-			fmt.Fprintf(&key, "\x00%d\x00%s", len(field), field)
+			key.field(field)
 		}
 		if len(input.warnings) > 0 {
-			fmt.Fprintf(&key, "\x00%d", len(input.warnings))
+			key.format("\x00%d", len(input.warnings))
 			for _, warning := range input.warnings {
-				fmt.Fprintf(&key, "\x00%d\x00%s", len(warning), warning)
+				key.field(warning)
 			}
 		}
 	}
-	modelHash := computeHash(key.String())
+	modelHash := key.sum()
 	if cached, ok := s.cache.Get(modelHash); ok {
 		return modelHash, cached, nil
 	}
@@ -1115,7 +1162,7 @@ func (s *Service) parseModelKeeping(ctx context.Context, inputs []sourceInput, m
 				if err := ctx.Err(); err != nil {
 					return "", nil, err
 				}
-				doc.Unfiltered, _ = passes.AnalyzeInBatch(inputs[i].name, inputs[i].kind, doc.Root,
+				doc.Unfiltered, _, _ = passes.AnalyzeInBatch(inputs[i].name, inputs[i].kind, doc.Root,
 					doc.Diagnostics, idx, passes.Options{Conformance: mode, Context: ctx}, batch)
 			}
 			// An analysis its context stopped between passes holds part of a report,
@@ -1404,6 +1451,10 @@ func (s *Service) Instantiate(ctx context.Context, req *pb.InstantiateRequest) (
 		return nil, statusErrorf(connect.CodeNotFound, msgModelNotFound, req.ModelHash)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Lookup symbol
 	syms := cached.LookupSymbol(req.SymbolId)
 	if len(syms) == 0 {
@@ -1419,19 +1470,35 @@ func (s *Service) Instantiate(ctx context.Context, req *pb.InstantiateRequest) (
 	defer held.lock(ctx)()
 	runtimeCtx := held.rt
 
+	// A caller that goes away raises the runtime's interrupt, so no further object is made.
+	var gone atomic.Bool
+	defer context.AfterFunc(ctx, func() { gone.Store(true) })()
+	runtimeCtx.SetInterrupt(&gone)
+	defer runtimeCtx.SetInterrupt(nil)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Serializing the graph materializes the objects under the root, so it is
 	// part of the creation: past the held-objects bound, none of them stays.
 	var graph protoconv.InstanceGraph
-	inst, err := runtimeCtx.InstantiateRead(sym, func(inst *runtime.Instance) error {
+	inst, err := runtimeCtx.InstantiateWhole(sym, func(inst *runtime.Instance) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		graph = s.instanceGraphToProto(runtimeCtx, inst, cached)
 		for _, err := range graph.Errors {
 			if errors.Is(err, runtime.ErrInstanceLimitExceeded) {
 				return err
 			}
 		}
-		return nil
+		// A context done by now fails the read, which abandons the objects just made.
+		return ctx.Err()
 	})
 	if err != nil {
+		if stopped := ctx.Err(); stopped != nil {
+			return nil, stopped
+		}
 		if status := held.exhausted(err); status != nil {
 			return nil, status
 		}
@@ -1819,11 +1886,31 @@ func (s *Service) rootSymbol(model *CachedModel, doc *CachedDocument) *pb.Symbol
 	return s.symbolInfoToProto(symbolfacts.Root(model.SymbolContext(), rootScope), model.Index)
 }
 
-// computeHash generates SHA-256 hash of content
-func computeHash(content string) string {
-	hash := sha256.Sum256([]byte(content))
-	return fmt.Sprintf("%x", hash)
+// modelKey hashes a model's cache key as its fields arrive, so no copy of the
+// source text is built to be hashed.
+type modelKey struct {
+	hash  hash.Hash
+	chunk [4096]byte
 }
+
+func newModelKey() *modelKey { return &modelKey{hash: sha256.New()} }
+
+func (k *modelKey) format(layout string, args ...any) {
+	fmt.Fprintf(k.hash, layout, args...)
+}
+
+// field writes one length-delimited field.
+func (k *modelKey) field(text string) {
+	k.format("\x00%d\x00", len(text))
+	for len(text) > 0 {
+		n := copy(k.chunk[:], text)
+		k.hash.Write(k.chunk[:n])
+		text = text[n:]
+	}
+}
+
+// sum is the key in hexadecimal.
+func (k *modelKey) sum() string { return hex.EncodeToString(k.hash.Sum(nil)) }
 
 // resolveEvent finds the definition an event name denotes: as written, else as
 // each namespace enclosing action sees it, innermost first; nil for none.

@@ -2,6 +2,7 @@
 package queryexec
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
@@ -131,6 +132,10 @@ func constantValue(constant semantics.Value) (Value, bool) {
 	case semantics.ValBool:
 		return BooleanValue(constant.Bool), true
 	case semantics.ValInfinity:
+		// ValueInfinity is the unbounded `*`; `-*` is the Real below every other.
+		if constant.IsNegativeInfinity() {
+			return RealValue(math.Inf(-1)), true
+		}
 		return Value{kind: ValueInfinity}, true
 	default:
 		return Value{}, false
@@ -295,6 +300,9 @@ func (v Value) Text(identity func(*symbols.Symbol) string) (string, bool) {
 	case ValueRational:
 		return RationalText(v.integer), true
 	case ValueReal:
+		if math.IsInf(v.real, 0) {
+			return semantics.FormatConst(semantics.ExtendedReal(v.real)), true
+		}
 		return strconv.FormatFloat(v.real, 'g', -1, 64), true
 	case ValueBoolean:
 		return strconv.FormatBool(v.boolean), true
@@ -392,10 +400,12 @@ func (c Column) WithWidth(width int) Column {
 // Origin returns the query expression that projected the column.
 func (c Column) Origin() symbols.Origin { return c.origin }
 
-// Cell is one immutable projected value sequence.
+// Cell is one immutable projected value sequence, with the source of each
+// value so a filter can tell a computed cell from a projected read.
 type Cell struct {
-	values []Value
-	origin symbols.Origin
+	values  []Value
+	sources []valueSource
+	origin  symbols.Origin
 }
 
 // Values returns an independent copy of the cell values.
@@ -444,7 +454,11 @@ func (r Row) Depth() int64 { return r.depth }
 func (r Row) Cells() []Cell {
 	out := make([]Cell, len(r.cells))
 	for i, cell := range r.cells {
-		out[i] = Cell{values: cell.Values(), origin: cell.origin}
+		out[i] = Cell{
+			values:  cell.Values(),
+			sources: append([]valueSource(nil), cell.sources...),
+			origin:  cell.origin,
+		}
 	}
 	return out
 }
@@ -479,6 +493,20 @@ func (r *RowSet) Rows() []Row {
 	return out
 }
 
+// Len returns the number of result rows.
+func (r *RowSet) Len() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.rows)
+}
+
+// Row returns an independent copy of the result row at index i.
+func (r *RowSet) Row(i int) Row {
+	row := r.rows[i]
+	return Row{element: row.element, cells: row.Cells(), depth: row.depth}
+}
+
 // Origin returns the entry query declaration.
 func (r *RowSet) Origin() symbols.Origin {
 	if r == nil {
@@ -499,7 +527,7 @@ func StaticColumn(label string, width int, origin symbols.Origin) Column {
 func StaticRow(cells []string, origin symbols.Origin) Row {
 	row := Row{cells: make([]Cell, len(cells))}
 	for i, text := range cells {
-		row.cells[i] = Cell{values: []Value{StringValue(text)}, origin: origin}
+		row.cells[i] = Cell{values: []Value{StringValue(text)}, sources: sourcesOf(1, sourceModel), origin: origin}
 	}
 	return row
 }
@@ -533,14 +561,38 @@ func (c Context) WrittenExpression(sym *symbols.Symbol) (string, bool) {
 func (c Context) PropertyText(v Value) (string, bool) {
 	text, ok := v.Text(c.Identity)
 	if sym, isElement := v.Element(); isElement && text == "" {
+		if stated, _, isParameter := c.statedParameterText(sym); isParameter {
+			return stated, stated != ""
+		}
 		return c.WrittenExpression(sym)
 	}
 	return text, ok
 }
 
-// elementText is what an element compares and orders as: its qualified name,
-// or the written text of an expression element, which has none.
+// statedParameterText is how a surface reads a parameter the notation of its action states, an element no
+// scope declares: the expression written for it, else its name under its action. ok is false for any other.
+func (c Context) statedParameterText(sym *symbols.Symbol) (text string, written, ok bool) {
+	owner := c.Model.NodeParameterOwner(sym)
+	if owner == nil {
+		return "", false, false
+	}
+	if text, _ := c.WrittenExpression(sym); text != "" {
+		return text, true, true
+	}
+	name, named := c.Model.EffectiveNamed(sym)
+	action, _ := ElementValue(owner).Text(c.Identity)
+	if !named || action == "" {
+		return "", false, true
+	}
+	return action + "::" + name, false, true
+}
+
+// elementText is what an element compares and orders as: its qualified name, or the text a surface reads
+// one with none as, a parameter its action's notation states or the written text of an expression element.
 func (e *executor) elementText(sym *symbols.Symbol) string {
+	if text, _, stated := e.context.statedParameterText(sym); stated {
+		return text
+	}
 	if name := symbols.FQNOf(sym); name != "" {
 		return name
 	}

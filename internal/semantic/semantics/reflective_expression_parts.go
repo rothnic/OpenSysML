@@ -64,7 +64,9 @@ func expressionElementMetaclassName(sym *symbols.Symbol) string {
 			return "Expression"
 		case symbols.ExpressionTriggerAction:
 			return "AcceptActionUsage"
-		case symbols.ExpressionPayload, symbols.ExpressionConnectorEnd, symbols.ExpressionTransitionLinkParameter, symbols.ExpressionTransitionLink:
+		case symbols.ExpressionLoopBody:
+			return "ActionUsage"
+		case symbols.ExpressionPayload, symbols.ExpressionAccess, symbols.ExpressionConnectorEnd, symbols.ExpressionTransitionLinkParameter, symbols.ExpressionTransitionLink:
 			return "ReferenceUsage"
 		case symbols.ExpressionTransitionSuccession:
 			return "SuccessionAsUsage"
@@ -116,6 +118,36 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 	}
 	journal(m, m.expressionParts, expr, expr.Decl)
 	parts := &expressionParts{}
+	if m.specialFormParts(expr, parts) {
+		m.expressionParts[expr] = parts
+		return parts
+	}
+	if _, constructor := expr.Decl.(*ast.ConstructorExpr); constructor {
+		// A constructor owns only its result, which owns the features its
+		// arguments value (KerML 8.3.4.8.3, KerML.xtext ConstructorResultMember).
+		parts.constructor = true
+		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
+	}
+	operands, typeArgument := ast.ExpressionOperands(expr.Decl)
+	m.operandParts(expr, parts, operands)
+	if typeArgument >= 0 {
+		parts.params = append(parts.params, m.expressionParameter(expr, symbols.ExpressionParameter, typeArgument))
+		parts.operands = append(parts.operands, nil)
+	}
+	if resultBearingExpressions[expressionElementMetaclassName(expr)] && parts.result == nil {
+		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
+	}
+	if slot, _, _ := m.expressionChainOf(expr); slot != "" {
+		parts.chain = m.expressionParameter(expr, symbols.ExpressionChainFeature, 0)
+		parts.chain.Expr.Slot = slot
+	}
+	m.expressionParts[expr] = parts
+	return parts
+}
+
+// specialFormParts fills parts for an expression whose form fixes them — a change wrapper, a body,
+// a `{ … }` reference, a change trigger, a satisfy subject's chain — and reports whether expr is one.
+func (m *Model) specialFormParts(expr *symbols.Symbol, parts *expressionParts) bool {
 	if expr.Expr.Role == symbols.ExpressionChangeWrapper {
 		// The wrapper owns the condition it refers to and its result; the
 		// condition's own parts hang off the condition (changeArgument).
@@ -128,8 +160,7 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 			Expr:       &symbols.ExpressionElement{Owner: expr, Role: symbols.ExpressionChangeCondition},
 		}
 		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-		m.expressionParts[expr] = parts
-		return parts
+		return true
 	}
 	if expr.Expr.Role == symbols.ExpressionBody {
 		// The body owns the parameters and members its scope declares, in the
@@ -151,8 +182,7 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 				Expr:       &symbols.ExpressionElement{Owner: expr, Role: symbols.ExpressionBodyResult},
 			}
 		}
-		m.expressionParts[expr] = parts
-		return parts
+		return true
 	}
 	if body, ok := expr.Decl.(*ast.BodyExpr); ok {
 		// A `{ … }` is a FeatureReferenceExpression whose referent is the body
@@ -171,8 +201,7 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 		journal(m, m.bodySymbols, body, body)
 		m.bodySymbols[body] = parts.body
 		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-		m.expressionParts[expr] = parts
-		return parts
+		return true
 	}
 	if event, ok := expr.Decl.(*ast.ChangeEvent); ok && event.Condition != nil {
 		// A change trigger binds one `in` parameter to a wrapper whose
@@ -188,24 +217,20 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 			Expr:       &symbols.ExpressionElement{Owner: parameter, Role: symbols.ExpressionChangeWrapper},
 		})
 		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-		m.expressionParts[expr] = parts
-		return parts
+		return true
 	}
 	if isSatisfySubjectChainValue(expr) {
 		// The subject's `by a.b` binds no parameter: its chain Feature leads its result.
 		parts.chain = m.expressionParameter(expr, symbols.ExpressionChainFeature, 0)
 		parts.chain.Expr.Slot = "referent"
 		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-		m.expressionParts[expr] = parts
-		return parts
+		return true
 	}
-	if _, constructor := expr.Decl.(*ast.ConstructorExpr); constructor {
-		// A constructor owns only its result, which owns the features its
-		// arguments value (KerML 8.3.4.8.3, KerML.xtext ConstructorResultMember).
-		parts.constructor = true
-		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-	}
-	operands, typeArgument := ast.ExpressionOperands(expr.Decl)
+	return false
+}
+
+// operandParts adds to parts the parameter each operand of expr binds and the operand it binds.
+func (m *Model) operandParts(expr *symbols.Symbol, parts *expressionParts, operands []ast.ExpressionOperand) {
 	for _, operand := range operands {
 		if operand.Index < 0 {
 			// A receiver no function is named for is an operand the
@@ -230,19 +255,6 @@ func (m *Model) expressionPartsOf(expr *symbols.Symbol) *expressionParts {
 			Expr:       &symbols.ExpressionElement{Owner: parameter, Role: symbols.ExpressionArgument, Index: operand.Index, Slot: operand.Slot},
 		})
 	}
-	if typeArgument >= 0 {
-		parts.params = append(parts.params, m.expressionParameter(expr, symbols.ExpressionParameter, typeArgument))
-		parts.operands = append(parts.operands, nil)
-	}
-	if resultBearingExpressions[expressionElementMetaclassName(expr)] && parts.result == nil {
-		parts.result = m.expressionParameter(expr, symbols.ExpressionResult, 0)
-	}
-	if slot, _, _ := m.expressionChainOf(expr); slot != "" {
-		parts.chain = m.expressionParameter(expr, symbols.ExpressionChainFeature, 0)
-		parts.chain.Expr.Slot = slot
-	}
-	m.expressionParts[expr] = parts
-	return parts
 }
 
 func (m *Model) expressionParameter(expr *symbols.Symbol, role symbols.ExpressionRole, index int) *symbols.Symbol {
@@ -306,6 +318,17 @@ func (m *Model) ExpressionResult(expr *symbols.Symbol) *symbols.Symbol {
 	return nil
 }
 
+// ConstructorNamedFeature is the feature of the instantiated type typ a constructor's
+// named argument names, which the argument's result feature redefines (KerML 8.3.4.8.3); nil when none.
+func (m *Model) ConstructorNamedFeature(typ *symbols.Symbol, name *ast.QualifiedName) *symbols.Symbol {
+	if m == nil || typ == nil || name == nil || len(name.Parts) == 0 {
+		return nil
+	}
+	// The last part, not the text's last segment: an unrestricted name may hold `::`.
+	formal, _ := m.LookupMember(typ, name.Parts[len(name.Parts)-1].Text)
+	return formal
+}
+
 // constructorArgumentFormal is the instantiated type's feature a constructor argument param stands for:
 // by name (`new T(x = 1)`, named true) or by position (KerML 8.3.4.8.3); nil when none resolves.
 func (m *Model) constructorArgumentFormal(param *symbols.Symbol) (formal *symbols.Symbol, named bool) {
@@ -329,11 +352,7 @@ func (m *Model) constructorArgumentFormal(param *symbols.Symbol) (formal *symbol
 	}
 	typ := m.referencedSymbol(expr, ctor.Type)
 	if name := operands[index].Name; name != nil {
-		if typ == nil {
-			return nil, true
-		}
-		formal, _ = m.LookupMember(typ, symbols.LastSegment(name.Text()))
-		return formal, true
+		return m.ConstructorNamedFeature(typ, name), true
 	}
 	if typ == nil {
 		return nil, false
@@ -463,6 +482,20 @@ func (m *Model) expressionMemberships(sym *symbols.Symbol) []*symbols.Symbol {
 		m.memberships[sym] = out
 		return out
 	}
+	if isLoopBody(sym) {
+		// A loop's body owns what it declares and the statements it writes, in source order.
+		out := m.withBodyMemberships(sym, nil, 0, make(map[*symbols.Symbol]bool))
+		out = mergeMemberships(out, statementMembershipsOf(sym, m.statementNodes(sym)))
+		m.memberships[sym] = out
+		return out
+	}
+	out := m.ownedExpressionMemberships(sym)
+	m.memberships[sym] = out
+	return out
+}
+
+// ownedExpressionMemberships is the memberships through which sym owns the elements its form gives it.
+func (m *Model) ownedExpressionMemberships(sym *symbols.Symbol) []*symbols.Symbol {
 	var out []*symbols.Symbol
 	if ends := m.synthesizedSuccessionEnds(sym); ends != nil {
 		// A transition's succession owns its two ends through an EndFeatureMembership each (SuccessionEndMembers).
@@ -508,8 +541,16 @@ func (m *Model) expressionMemberships(sym *symbols.Symbol) []*symbols.Symbol {
 		out = appendOwningMembership(out, sym, value)
 	} else if value := m.sendParameterValue(sym); value != nil {
 		out = appendOwningMembership(out, sym, value)
+	} else {
+		// A control action's parameter owns its value, then the feature an assignment's target nests.
+		if value := m.controlParameterValue(sym); value != nil && value.Expr.Slot != "target" {
+			// A chained target's base is owned by the chain the assignment writes whole.
+			out = appendOwningMembership(out, sym, value)
+		}
+		for _, feature := range m.accessFeatures(sym) {
+			out = appendOwningMembership(out, sym, feature)
+		}
 	}
-	m.memberships[sym] = out
 	return out
 }
 
@@ -1043,7 +1084,14 @@ func (m *Model) chainFeatureMemberships(chain *symbols.Symbol) []*symbols.Symbol
 
 // ChainingFeatures are the features a chain Feature chains, in order.
 func (m *Model) ChainingFeatures(chain *symbols.Symbol) []*symbols.Symbol {
+	if chain != nil && chain.Inclusion != nil {
+		return m.impliedChainingFeatures(chain)
+	}
 	links := []*symbols.Symbol{}
+	if chain == nil || (chain.Chain == nil && chain.Expr == nil) {
+		// Only a chain a relationship targets or an expression writes owns FeatureChainings.
+		return links
+	}
 	for _, chaining := range m.OwnedRelationships(chain) {
 		if chaining.Implicit != nil && chaining.Implicit.Form == symbols.ImplicitFeatureChaining && chaining.Implicit.Member != nil {
 			links = append(links, chaining.Implicit.Member)

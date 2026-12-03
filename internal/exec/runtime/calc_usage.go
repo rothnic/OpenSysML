@@ -546,7 +546,7 @@ func (ctx *Context) startCalcUsage(shape *loadedCalc, key calcUsageKey, reader *
 	// seeded with the parameters bound so far, ending with it — not the object
 	// occurrenceOf caches under the symbol, which every run would share.
 	start.occurrence = &calcOccurrence{}
-	if isBehaviorDefKind(shape.Sym.Kind) {
+	if shape.Sym.Kind.IsBehaviorDef() {
 		start.occurrence.materialize = func() (*Instance, error) {
 			if start.occurrence.inst != nil {
 				return start.occurrence.inst, nil
@@ -595,7 +595,7 @@ func (ctx *Context) startCalcUsage(shape *loadedCalc, key calcUsageKey, reader *
 		// A definition run that fails to bind never runs, so its occurrence —
 		// materialized already if an earlier parameter read `this` — ends with
 		// it; a usage's symbol-cached object is no run's to end.
-		if isBehaviorDefKind(shape.Sym.Kind) && start.occurrence.inst != nil {
+		if shape.Sym.Kind.IsBehaviorDef() && start.occurrence.inst != nil {
 			start.occurrence.ended = true
 			ctx.endPerformanceLife(start.occurrence.inst)
 		}
@@ -943,7 +943,7 @@ func (ctx *Context) runCalcUsage(start *calcUsageStart) (*calcRun, error) {
 // for `this`, once the run's outputs and verdicts have all been read; a usage
 // run's occurrence is the object the symbol caches, which outlives the run.
 func (run *calcRun) endOccurrence(ctx *Context) {
-	if run == nil || run.occurrence == nil || !isBehaviorDefKind(run.shape.Sym.Kind) || run.occurrence.ended {
+	if run == nil || run.occurrence == nil || !run.shape.Sym.Kind.IsBehaviorDef() || run.occurrence.ended {
 		return
 	}
 	run.occurrence.ended = true
@@ -1158,18 +1158,25 @@ func (ec *EvalContext) evalCalcUsageMembers(sym *symbols.Symbol, parts []ast.Nam
 	if len(parts) == 0 {
 		return Value{}, fmt.Errorf("empty member chain")
 	}
+	return ec.evalCalcUsageMembersAs(sym, parts[0].Text, parts)
+}
+
+// evalCalcUsageMembersAs is evalCalcUsageMembers reading the first of parts under the
+// name first, which the usage gives the member an inherited path wrote under another.
+func (ec *EvalContext) evalCalcUsageMembersAs(sym *symbols.Symbol, first string, parts []ast.NameSegment) (Value, error) {
 	start, run, err := ec.ctx.beginCalcUsage(ec, sym)
 	if err == nil && run == nil {
 		run, err = ec.ctx.finishCalcUsageRun(start)
 	}
 	if err != nil {
-		if value, ok := ec.ctx.unboundSubjectRead(sym, parts[0].Text, err); ok {
-			return ec.chainMemberValue(value, parts[1:], parts[0].Text)
+		if value, ok := ec.ctx.unboundSubjectRead(sym, first, err); ok {
+			return ec.chainMemberValue(value, parts[1:], first)
 		}
 		return Value{}, err
 	}
+	name := first
 	for {
-		nested, ok, err := run.nestedUsage(ec.ctx, parts[0].Text)
+		nested, ok, err := run.nestedUsage(ec.ctx, name)
 		if err != nil {
 			return Value{}, err
 		}
@@ -1186,8 +1193,8 @@ func (ec *EvalContext) evalCalcUsageMembers(sym *symbols.Symbol, parts []ast.Nam
 				ErrNoValue, run.shape.Label, run.shape.OutputNames(),
 			)
 		}
+		name = parts[0].Text
 	}
-	name := parts[0].Text
 	if value, ok, err := run.memberValue(ec.ctx, name); ok {
 		if err != nil {
 			return Value{}, err
@@ -1196,7 +1203,7 @@ func (ec *EvalContext) evalCalcUsageMembers(sym *symbols.Symbol, parts []ast.Nam
 	}
 	value, err := run.output(ec.ctx, name)
 	if errors.Is(err, errUnknownOutput) {
-		if value, ok, readErr := ec.occurrenceMember(run, parts); ok {
+		if value, ok, readErr := ec.occurrenceMember(run, name, parts[1:]); ok {
 			return value, readErr
 		}
 	}
@@ -1276,7 +1283,7 @@ func (shape *loadedCalc) readsOpen(nested *EvalContext, args calcArgs) bool {
 		return false
 	}
 	owner := sym.Owner()
-	return owner == nil || !(isBehaviorDefKind(owner.Kind) || lower.IsCalcUsageSymbol(owner))
+	return owner == nil || !(owner.Kind.IsBehaviorDef() || lower.IsCalcUsageSymbol(owner))
 }
 
 // openValue is the undetermined value an output or body local of an open run reads:
@@ -1366,8 +1373,7 @@ func (ctx *Context) usageOccurrenceOf(key calcUsageKey, owner *Instance) (*Insta
 
 // occurrenceMember reads a feature the run holds no binding for — the objective, a
 // requirement or part the usage declares — from the usage's occurrence, as on any object.
-func (ec *EvalContext) occurrenceMember(run *calcRun, parts []ast.NameSegment) (Value, bool, error) {
-	name := parts[0].Text
+func (ec *EvalContext) occurrenceMember(run *calcRun, name string, rest []ast.NameSegment) (Value, bool, error) {
 	sym, found := ec.ctx.model.semantics.LookupMember(run.shape.Sym, name)
 	if !found || declaresType(sym) || run.occurrence == nil || run.occurrence.materialize == nil {
 		return Value{}, false, nil
@@ -1379,7 +1385,7 @@ func (ec *EvalContext) occurrenceMember(run *calcRun, parts []ast.NameSegment) (
 	if _, carried := inst.FeatureValues[name]; !carried {
 		return Value{}, false, nil
 	}
-	value, err := ec.chainFeatureValue(inst, name, parts[1:], name)
+	value, err := ec.chainFeatureValue(inst, name, rest, name)
 	return value, true, err
 }
 
@@ -1428,6 +1434,56 @@ func (ec *EvalContext) calcUsageOperand(operand ast.Node) (*symbols.Symbol, bool
 		return nil, false, nil
 	}
 	return sym, true, nil
+}
+
+// redefiningCalcUsage is the calc usage the running behavior, else the type of the object
+// being evaluated, has in place of the inherited sym by redefining it under any name, and
+// the name that usage gives the member an inherited expression wrote after sym as first.
+func (ec *EvalContext) redefiningCalcUsage(operand ast.Node, sym *symbols.Symbol, first string) (*symbols.Symbol, string) {
+	if ref, ok := operand.(*ast.FeatureReference); !ok || len(ref.Name.Parts) != 1 {
+		return sym, first
+	}
+	sem := ec.ctx.model.semantics
+	for _, typ := range []*symbols.Symbol{ec.runningBehavior(), ec.selfType()} {
+		if typ == nil || !sem.InheritanceMasked(typ, sym) {
+			continue
+		}
+		for _, member := range sem.MembersOf(typ) {
+			if lower.IsCalcUsageSymbol(member) && ec.ctx.redefinesTransitively(member, sym) {
+				return member, ec.redefiningMemberName(sym, member, first)
+			}
+		}
+	}
+	return sym, first
+}
+
+// redefiningMemberName is the name redefining gives the member usage holds as name; a
+// member it declares anew under name is another feature and does not stand for that one.
+func (ec *EvalContext) redefiningMemberName(usage, redefining *symbols.Symbol, name string) string {
+	sem := ec.ctx.model.semantics
+	written, found := sem.LookupMember(usage, name)
+	if !found {
+		return name
+	}
+	for _, member := range sem.MembersOf(redefining) {
+		if !ec.ctx.redefinesTransitively(member, written) {
+			continue
+		}
+		// An unnamed redefining member answers to the name of the one it redefines.
+		if effective := sem.EffectiveNameOf(member); effective != "" {
+			return effective
+		}
+		return name
+	}
+	return name
+}
+
+// selfType is the type of the object the expression is bound to, nil when it is bound to none.
+func (ec *EvalContext) selfType() *symbols.Symbol {
+	if ec.self == nil {
+		return nil
+	}
+	return ec.self.Type
 }
 
 // namesValue reports whether name is a local binding or a valued feature of the

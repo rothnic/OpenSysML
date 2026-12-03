@@ -15,12 +15,12 @@
       "presentDifferent": 18,
       "oursMissing": 7,
       "pilotMissing": 16,
-      "absentBoth": 98,
+      "absentBoth": 100,
       "indeterminate": 1,
       "pilotNondeterministic": 0
     },
     "unkeyedReferences": 5,
-    "extensionProperties": 36,
+    "extensionProperties": 37,
     "duplicateElements": {
       "ours": 0,
       "pilot": 0
@@ -191,6 +191,7 @@
     "OwningMembership.memberElement": [2,0,0,0,0,0,0],
     "OwningMembership.memberElementId": [2,0,0,0,0,0,0],
     "OwningMembership.memberName": [2,0,0,0,0,0,0],
+    "OwningMembership.memberShortName": [0,0,0,0,2,0,0],
     "OwningMembership.membershipOwningNamespace": [2,0,0,0,0,0,0],
     "OwningMembership.ownedAnnotation": [0,0,0,0,2,0,0],
     "OwningMembership.ownedElement": [0,0,0,0,2,0,0],

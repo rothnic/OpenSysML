@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Open-MBEE/OpenSysML/internal/exec/analysis/enginewire"
-	"github.com/Open-MBEE/OpenSysML/tests/testutil/gobuild"
 )
 
 // The stand-in engine's variables and modes, from testdata/enginestandin.
@@ -30,32 +27,14 @@ const (
 	engineStandinProgress = "ENGINE_STANDIN_PROGRESS"
 )
 
-var (
-	engineStandinOnce sync.Once
-	engineStandinPath string
-	engineStandinErr  error
-)
-
 // engineStandin builds the stand-in engine once per test binary and returns its path.
 func engineStandin(t *testing.T) string {
 	t.Helper()
-	engineStandinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "enginestandin")
-		if err != nil {
-			engineStandinErr = err
-			return
-		}
-		engineStandinPath = filepath.Join(dir, "enginestandin")
-		build := exec.Command("go", gobuild.Args(engineStandinPath)...)
-		build.Dir = filepath.Join("testdata", "enginestandin")
-		if out, err := build.CombinedOutput(); err != nil {
-			engineStandinErr = fmt.Errorf("go build: %v\n%s", err, out)
-		}
-	})
-	if engineStandinErr != nil {
-		t.Fatalf("building the stand-in engine: %v", engineStandinErr)
+	path, err := testBuilds.Build("enginestandin", filepath.Join("testdata", "enginestandin"))
+	if err != nil {
+		t.Fatalf("building the stand-in engine: %v", err)
 	}
-	return engineStandinPath
+	return path
 }
 
 // standinEntry is the manifest entry the stand-in answers describe for by default.
@@ -71,7 +50,7 @@ func standinEntry(t *testing.T) EngineEntry {
 // standinSession starts a session with the stand-in under a short timeout.
 func standinSession(t *testing.T, entry EngineEntry, timeout time.Duration) *session {
 	t.Helper()
-	s, err := startSession(entry, DefaultOutputLimit, timeout)
+	s, err := startSession(context.Background(), entry, DefaultOutputLimit, timeout)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -132,7 +111,7 @@ func TestSessionHandshakeMismatchIsTypedPerField(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.field, func(t *testing.T) {
 			t.Setenv(engineStandinDescribe, c.describe)
-			_, err := startSession(standinEntry(t), DefaultOutputLimit, 5*time.Second)
+			_, err := startSession(context.Background(), standinEntry(t), DefaultOutputLimit, 5*time.Second)
 			var mismatch *HandshakeError
 			if !errors.As(err, &mismatch) || mismatch.Field != c.field {
 				t.Fatalf("got %v, want a HandshakeError on %s", err, c.field)
@@ -148,7 +127,7 @@ func TestSessionHandshakeMismatchIsTypedPerField(t *testing.T) {
 func TestSessionStartupFailuresAreTyped(t *testing.T) {
 	t.Run("exit at start", func(t *testing.T) {
 		t.Setenv(engineStandinMode, "exit-at-start")
-		_, err := startSession(standinEntry(t), DefaultOutputLimit, 5*time.Second)
+		_, err := startSession(context.Background(), standinEntry(t), DefaultOutputLimit, 5*time.Second)
 		var exited *EngineExitedError
 		if !errors.As(err, &exited) || exited.Started || !strings.Contains(exited.Stderr, "cannot load formalism") {
 			t.Fatalf("got %v", err)
@@ -156,7 +135,7 @@ func TestSessionStartupFailuresAreTyped(t *testing.T) {
 	})
 	t.Run("silent describe", func(t *testing.T) {
 		t.Setenv(engineStandinMode, "silent-describe")
-		_, err := startSession(standinEntry(t), DefaultOutputLimit, 200*time.Millisecond)
+		_, err := startSession(context.Background(), standinEntry(t), DefaultOutputLimit, 200*time.Millisecond)
 		var timeout *EngineTimeoutError
 		if !errors.As(err, &timeout) || timeout.Method != enginewire.MethodDescribe {
 			t.Fatalf("got %v", err)
@@ -165,7 +144,7 @@ func TestSessionStartupFailuresAreTyped(t *testing.T) {
 	t.Run("absent program", func(t *testing.T) {
 		entry := standinEntry(t)
 		entry.Executable = filepath.Join(t.TempDir(), "missing")
-		_, err := startSession(entry, DefaultOutputLimit, time.Second)
+		_, err := startSession(context.Background(), entry, DefaultOutputLimit, time.Second)
 		if !errors.Is(err, ErrProcessAbsent) {
 			t.Fatalf("got %v", err)
 		}
@@ -234,7 +213,7 @@ func TestSessionProtocolBreaksEndTheSession(t *testing.T) {
 func TestSessionLineOverTheBoundEndsTheSession(t *testing.T) {
 	t.Setenv(engineStandinMode, "overflow")
 	entry := standinEntry(t)
-	s, err := startSession(entry, 64<<10, 5*time.Second)
+	s, err := startSession(context.Background(), entry, 64<<10, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +230,7 @@ func TestSessionStderrOverTheBoundEndsTheSession(t *testing.T) {
 	for _, mode := range []string{"stderr-flood", "stderr-flood-exit"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(engineStandinMode, mode)
-			s, err := startSession(standinEntry(t), 64<<10, 5*time.Second)
+			s, err := startSession(context.Background(), standinEntry(t), 64<<10, 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -434,7 +413,7 @@ func TestEnginePoolHonorsConcurrent(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					s, err := pool.acquire()
+					s, err := pool.acquire(context.Background())
 					if err != nil {
 						failures.Add(1)
 						return
@@ -461,7 +440,7 @@ func TestEnginePoolHonorsConcurrent(t *testing.T) {
 				t.Fatalf("a nonconcurrent entry started %d processes for 8 concurrent requests", started)
 			}
 			pool.close()
-			if _, err := pool.acquire(); !errors.Is(err, ErrSessionEnded) {
+			if _, err := pool.acquire(context.Background()); !errors.Is(err, ErrSessionEnded) {
 				t.Fatalf("acquire after close got %v", err)
 			}
 			data, _ := os.ReadFile(record)
@@ -476,7 +455,7 @@ func TestEnginePoolHonorsConcurrent(t *testing.T) {
 func TestEnginePoolEndsTheEngineForThePlanAtTheFirstFault(t *testing.T) {
 	t.Setenv(engineStandinMode, "not-json")
 	pool := newEnginePool(standinEntry(t), DefaultOutputLimit, 5*time.Second)
-	s, err := pool.acquire()
+	s, err := pool.acquire(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +463,7 @@ func TestEnginePoolEndsTheEngineForThePlanAtTheFirstFault(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	pool.put(s)
-	if _, err := pool.acquire(); !errors.Is(err, ErrSessionEnded) || !errors.Is(err, ErrProtocol) {
+	if _, err := pool.acquire(context.Background()); !errors.Is(err, ErrSessionEnded) || !errors.Is(err, ErrProtocol) {
 		t.Fatalf("acquire after the fault got %v", err)
 	}
 	pool.close()

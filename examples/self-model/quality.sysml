@@ -72,7 +72,7 @@ package OpenSysMLInvariants {
         doc /* Every bundled standard library file parses clean. */
         subject stdlib : StandardLibrary;
         require constraint {
-            stdlib.bundledFileCount == 112
+            stdlib.bundledFileCount == 114
         }
     }
 
@@ -317,8 +317,8 @@ package OpenSysMLGates {
     verification def RaceSuite {
         doc /* make test-shard SHARD=<shard> */
         attribute shardList : String = "scripts/race-shard.sh";
-        attribute shards : String = "runtime, runtime-corpus, runtime-exploration, model, smt, corpus, corpus-sweep, export, export-library, export-examples, export-corpus, graph, graph-corpora, codegen, translate, translate-structure, grpc, tools, internal, rest, migrate, cli";
-        attribute shardCount : Integer = 22;
+        attribute shards : String = "runtime, runtime-corpus, runtime-exploration, model, smt, corpus, corpus-sweep-committed, corpus-sweep-corpora, export, export-library, export-examples, export-corpus, graph, graph-corpora, codegen, translate, translate-structure, grpc, tools, internal, rest, migrate, cli";
+        attribute shardCount : Integer = 23;
         attribute nodeCount : Integer = 17;
         subject runtime : Runtime;
         objective {
@@ -494,6 +494,7 @@ package OpenSysMLCodebase {
     allocate opensysml.node to tree.clientLibraries;
     allocate opensysml.rust to tree.clientLibraries;
     allocate opensysml.java to tree.clientLibraries;
+    allocate opensysml.dotnet to tree.clientLibraries;
     allocate opensysml.julia to tree.clientLibraries;
     allocate opensysml.matlab to tree.clientLibraries;
     allocate opensysml.kernelPackage to tree.clientLibraries;

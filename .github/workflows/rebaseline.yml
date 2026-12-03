@@ -45,6 +45,8 @@ env:
     client/node/src/generated/sysml_pb.ts
     client/rust/opensysml/src/proto/sysml/sysml.rs
     client/rust/conformance/sysml.descriptor.binpb
+    client/dotnet/src/OpenMBEE.OpenSysML/Wire/Sysml.cs
+    client/dotnet/src/OpenMBEE.OpenSysML/Wire/SysmlGrpc.cs
   # Hand-written pages carrying a generated block `make docs-counts` rewrites.
   DOC_COUNT_PATHS: |
     README.md
@@ -67,13 +69,14 @@ jobs:
     # A run takes about 20 minutes; a hung one must not hold a runner the merge queue is waiting for.
     timeout-minutes: 60
     steps:
+      # The head the label was applied to, by commit: a branch name is whatever was pushed to it since.
       - name: Check out the pull request branch
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         continue-on-error: true
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           token: ${{ secrets.REBASELINE_TOKEN || github.token }}
 
@@ -83,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           token: ${{ secrets.REBASELINE_TOKEN || github.token }}
 
@@ -132,12 +135,7 @@ jobs:
 
       # Pinned by digest, so a substituted asset is not run.
       - name: Install buf
-        run: |
-          curl -fsSL --proto '=https' --proto-redir '=https' -o /tmp/buf \
-            https://github.com/bufbuild/buf/releases/download/v1.57.2/buf-Linux-x86_64
-          echo "644e6fa4a62afc2b0d425d3ac9538d2f512947c0f2e82fc95c41a5eab6729414  /tmp/buf" | sha256sum --check --strict
-          sudo install -m 0755 /tmp/buf /usr/local/bin/buf
-          buf --version
+        run: scripts/ci-install-buf.sh
 
       # Pinned to the version recorded in the committed stubs (GRPC_GENERATED_VERSION).
       - name: Install the pinned grpcio-tools

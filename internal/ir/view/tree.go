@@ -124,7 +124,7 @@ func (r *Renderer) treeDescendants(view, sym *symbols.Symbol, members func(*symb
 		defer leave(path, added)
 		folded := depth >= bound || r.collapsedIn(view, sym)
 		for _, member := range members(sym) {
-			if recursive != nil && member.Owner() != sym {
+			if recursive != nil && !declares(sym, member) {
 				continue
 			}
 			if treeParameter(sym, member) {
@@ -205,23 +205,16 @@ type treeWalk struct {
 // qualified name, which is what an exposed element is reported by; a member
 // nested in it is named as it was declared.
 func (r *Renderer) treeNode(walk treeWalk, sym, owner *symbols.Symbol, depth int, qualified bool) *Node {
-	if walk.occurrence == "" {
-		walk.occurrence = r.notationName(sym)
-	} else {
-		walk.occurrence += "::" + localName(sym)
-	}
+	walk.occurrence = r.occurrenceName(walk.occurrence, sym)
 	var foldKey treeQueryKey
 	var representative expansionRepresentative
 	canFold := false
 	if walk.fold != nil {
 		foldKey, representative, canFold = walk.fold.representative(sym, owner, walk.path, depth, qualified)
 	}
-	var key treeQueryKey
-	if walk.query != nil {
-		key = walk.query.key(sym, owner, walk.path, qualified)
-		if previous := walk.query.node(key, depth); previous != nil {
-			return previous
-		}
+	key, previous := walk.queried(sym, owner, depth, qualified)
+	if previous != nil {
+		return previous
 	}
 	view, out := walk.view, walk.out
 	node := r.treeNodeShallow(walk, sym, owner, qualified)
@@ -247,24 +240,13 @@ func (r *Renderer) treeNode(walk treeWalk, sym, owner *symbols.Symbol, depth int
 	// A parameter is a pin of its owner's node, drawn at every depth. At the depth
 	// bound, or collapsed, an element keeps its ports and pins — they count at
 	// their owner's depth — and nothing else nested is drawn.
-	bound, cut := 0, 0
-	if walk.query != nil {
-		bound = walk.query.bound
-	} else {
-		bound = r.walkBound(view)
-	}
+	bound, cut := walk.bound(r), 0
 	folded := depth >= bound || collapsed(node)
 	skipped := false
 	foldsBefore := out.foldedOccurrences
 	insideFold := walk.insideFold
-	var members []*symbols.Symbol
-	if walk.query != nil {
-		members = walk.query.members(sym)
-	} else {
-		members = r.walkMembers(view, sym)
-	}
-	for _, member := range members {
-		if recursive != nil && member.Owner() != sym {
+	for _, member := range walk.members(r, sym) {
+		if recursive != nil && !declares(sym, member) {
 			continue
 		}
 		if treeParameter(sym, member) {
@@ -283,7 +265,7 @@ func (r *Renderer) treeNode(walk treeWalk, sym, owner *symbols.Symbol, depth int
 		}
 		walk.insideFold = insideFold || canFold
 		child := r.treeNode(walk, member, sym, depth+1, false)
-		child.Inherited = member.Owner() != sym
+		child.Inherited = !declares(sym, member)
 		node.Children = append(node.Children, child)
 	}
 	if cut > 0 {
@@ -294,13 +276,52 @@ func (r *Renderer) treeNode(walk treeWalk, sym, owner *symbols.Symbol, depth int
 		node.Children = append(node.Children, r.annotationChildren(walk.ids, view, sym, out)...)
 	}
 	if walk.fold != nil {
-		if skipped {
-			walk.fold.note(out, sym, node, representative)
-		} else if !insideFold && out.foldedOccurrences == foldsBefore {
-			walk.fold.remember(foldKey, depth, walk.occurrence)
-		}
+		walk.recordFold(sym, node, representative, foldKey, depth, skipped, !insideFold && out.foldedOccurrences == foldsBefore)
 	}
 	return node
+}
+
+// occurrenceName is the name of sym's occurrence under the occurrence named outer, sym's own notation name at a root.
+func (r *Renderer) occurrenceName(outer string, sym *symbols.Symbol) string {
+	if outer == "" {
+		return r.notationName(sym)
+	}
+	return outer + "::" + localName(sym)
+}
+
+// queried is sym's key in the walk's query and the node the query already drew for it at depth, if any.
+func (walk treeWalk) queried(sym, owner *symbols.Symbol, depth int, qualified bool) (treeQueryKey, *Node) {
+	if walk.query == nil {
+		return treeQueryKey{}, nil
+	}
+	key := walk.query.key(sym, owner, walk.path, qualified)
+	return key, walk.query.node(key, depth)
+}
+
+// bound is the depth the walk draws to: its query's, else the view's.
+func (walk treeWalk) bound(r *Renderer) int {
+	if walk.query != nil {
+		return walk.query.bound
+	}
+	return r.walkBound(walk.view)
+}
+
+// members is the members of sym the walk draws: its query's, else the view's.
+func (walk treeWalk) members(r *Renderer, sym *symbols.Symbol) []*symbols.Symbol {
+	if walk.query != nil {
+		return walk.query.members(sym)
+	}
+	return r.walkMembers(walk.view, sym)
+}
+
+// recordFold notes the fold of sym's node when a member was skipped, else remembers the occurrence,
+// drawn whole, as the representative of its key.
+func (walk treeWalk) recordFold(sym *symbols.Symbol, node *Node, representative expansionRepresentative, key treeQueryKey, depth int, skipped, whole bool) {
+	if skipped {
+		walk.fold.note(walk.out, sym, node, representative)
+	} else if whole {
+		walk.fold.remember(key, depth, walk.occurrence)
+	}
 }
 
 // annotationChildren are the annotation nodes of what sym declares in its body
@@ -487,13 +508,19 @@ func (r *Renderer) effectiveMembers(sym *symbols.Symbol) []*symbols.Symbol {
 	return out
 }
 
+// declares reports whether member is declared in sym's own body. Its scope says so where
+// Owner does not: an annotation body resolved against its metadata definition is owned by it.
+func declares(sym, member *symbols.Symbol) bool {
+	return sym != nil && member != nil && sym.Scope != nil && member.OwnerScope == sym.Scope
+}
+
 // standIns maps each inherited feature an own member masks (KerML 7.4.7), by clause or by
 // parameter position, to that member; a redefinition masking nothing stands in for none.
 func (r *Renderer) standIns(sym *symbols.Symbol, own []*symbols.Symbol) map[*symbols.Symbol]*symbols.Symbol {
 	out := map[*symbols.Symbol]*symbols.Symbol{}
 	for _, member := range own {
 		for _, base := range r.model.MaskingRedefinedFeatures(member) {
-			if base.Owner() != sym && out[base] == nil {
+			if !declares(sym, base) && out[base] == nil {
 				out[base] = member
 			}
 		}
@@ -510,7 +537,7 @@ func (r *Renderer) inheritedMembers(sym *symbols.Symbol, own []*symbols.Symbol, 
 	}
 	shown := map[*symbols.Symbol]bool{}
 	for _, member := range r.model.MembersOf(sym) {
-		if member != sym && !seen[member] && member.Owner() != sym && member.IsFeature() && !semantics.IsVariant(member) &&
+		if member != sym && !seen[member] && !declares(sym, member) && member.IsFeature() && !semantics.IsVariant(member) &&
 			r.contentKind(member) && !r.libraryDeclared(member) {
 			shown[member] = true
 		}

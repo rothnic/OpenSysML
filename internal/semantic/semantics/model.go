@@ -96,6 +96,11 @@ type Model struct {
 	valueGenerals map[*symbols.Symbol]*symbols.Symbol
 	// allDeclaredSupers memoizes AllDeclaredSupertypes, which every variation-point query at run time reads.
 	allDeclaredSupers map[*symbols.Symbol][]*symbols.Symbol
+	// boundSubjects memoizes the declaration a case's subject binds, so a query
+	// projecting it over many rows resolves each binding once (see bound_subject.go).
+	boundSubjects map[*symbols.Symbol]boundSubjectResult
+	// computingBoundSubjects guards a binding whose resolution reaches its own case.
+	computingBoundSubjects map[*symbols.Symbol]bool
 	// implicitSubsettings memoizes the owner feature each nested usage implicitly
 	// subsets (see nested.go).
 	implicitSubsettings map[*symbols.Symbol][]*symbols.Symbol
@@ -120,6 +125,7 @@ type Model struct {
 
 	dimensions    map[*symbols.Symbol]dimensionResult // units to the dimension they measure in
 	dimensioning  map[*symbols.Symbol]bool            // units whose dimension is being derived, to detect a cycle
+	referencing   map[*symbols.Symbol]bool            // logarithmic scales whose referenceQuantity is being measured, to detect a cycle
 	libSymbols    map[string]*symbols.Symbol          // library elements resolved by qualified name
 	baseUnits     map[*symbols.Symbol]*symbols.Symbol // base quantities to SI::si's base units, nil until read
 	coherentUnits map[string][]coherentUnit           // declared coherent units by reduced factors, nil until indexed
@@ -162,6 +168,8 @@ type Model struct {
 	// computingRedefined holds the resolver depth of each RedefinedFeatures call on
 	// the stack, so a re-entrant query is cut short rather than memoized empty.
 	computingRedefined map[*symbols.Symbol]int
+	// computingDerivedFeaturing holds the resolver depth of each DerivedFeaturingTypes call on the stack.
+	computingDerivedFeaturing map[*symbols.Symbol]int
 	// redefLoss memoizes what each type does not inherit, redefOwn what its own
 	// features redefine (inheritance_loss.go).
 	redefLoss map[*symbols.Symbol]*inheritanceLoss
@@ -219,9 +227,22 @@ type Model struct {
 	expressionParts         map[*symbols.Symbol]*expressionParts
 	transitionParts         map[*symbols.Symbol]*transitionParts
 	sendParts               map[*symbols.Symbol]*sendParts
-	ownedAnnotations        map[*symbols.Symbol][]*symbols.Symbol
-	annotatingRels          map[*symbols.Symbol][]*symbols.Symbol
-	ownedImports            map[*symbols.Symbol][]*symbols.Symbol
+	controlParts            map[*symbols.Symbol]*controlParts
+	// impliedBindings, bindingOfConnector and impliedChains hold the elements implied binding connectors need.
+	impliedBindings    map[*symbols.Symbol][]*impliedBinding
+	bindingOfConnector map[*symbols.Symbol]*impliedBinding
+	impliedChains      map[*symbols.Symbol]*impliedChain
+	impliedFeatures    map[*symbols.Symbol]*impliedFeatures
+	// includesImplied has reflection include the implied relationships as elements (IncludeImpliedRelationships).
+	includesImplied bool
+	// impliedRels memoizes ImpliedRelationships, snapshotsFeatures the snapshots feature held per variable feature.
+	impliedRels       map[*symbols.Symbol][]*symbols.Symbol
+	snapshotsFeatures map[*symbols.Symbol]*symbols.Symbol
+	// impliedMemberships memoizes ImpliedMemberships.
+	impliedMemberships map[*symbols.Symbol][]*symbols.Symbol
+	ownedAnnotations   map[*symbols.Symbol][]*symbols.Symbol
+	annotatingRels     map[*symbols.Symbol][]*symbols.Symbol
+	ownedImports       map[*symbols.Symbol][]*symbols.Symbol
 	// rootNamespaces memoizes each document's reflected RootNamespace (see reflective_root.go).
 	rootNamespaces map[string]*symbols.Symbol
 }
@@ -273,6 +294,8 @@ func NewModel(resolver *resolve.Resolver) *Model {
 		impliedSpecializations: make(map[*symbols.Symbol][]*symbols.Symbol),
 		valueGenerals:          make(map[*symbols.Symbol]*symbols.Symbol),
 		allDeclaredSupers:      make(map[*symbols.Symbol][]*symbols.Symbol),
+		boundSubjects:          make(map[*symbols.Symbol]boundSubjectResult),
+		computingBoundSubjects: make(map[*symbols.Symbol]bool),
 		implicitSubsettings:    make(map[*symbols.Symbol][]*symbols.Symbol),
 		usageBase:              make(map[*symbols.Symbol]*symbols.Symbol),
 		kermlBase:              make(map[*symbols.Symbol]*symbols.Symbol),
@@ -288,6 +311,7 @@ func NewModel(resolver *resolve.Resolver) *Model {
 
 		dimensions:   make(map[*symbols.Symbol]dimensionResult),
 		dimensioning: make(map[*symbols.Symbol]bool),
+		referencing:  make(map[*symbols.Symbol]bool),
 		libSymbols:   make(map[string]*symbols.Symbol),
 
 		filterPreds:      make(map[ast.Node]*symbols.FilterPredicate),
@@ -299,31 +323,32 @@ func NewModel(resolver *resolve.Resolver) *Model {
 		layoutSites:      make(map[*symbols.Symbol][]*LayoutSite),
 		declSymbols:      make(map[*symbols.Scope]map[ast.Node]*symbols.Symbol),
 
-		redefined:             make(map[*symbols.Symbol][]*symbols.Symbol),
-		computingRedefined:    make(map[*symbols.Symbol]int),
-		redefLoss:             make(map[*symbols.Symbol]*inheritanceLoss),
-		redefOwn:              make(map[*symbols.Symbol]*ownRedefinitions),
-		walkingLoss:           make(map[*symbols.Symbol]int),
-		redefClosure:          make(map[*symbols.Symbol]map[*symbols.Symbol]bool),
-		restatesFrameRoot:     make(map[*symbols.Symbol]bool),
-		restatesReferenceRoot: make(map[*symbols.Symbol]bool),
-		computingRedefClosure: make(map[*symbols.Symbol]bool),
-		unique:                make(map[*symbols.Symbol]bool),
-		readOnly:              make(map[*symbols.Symbol]ReadOnly),
-		paramRanges:           make(map[*symbols.Symbol]Range),
-		ctorSlots:             make(map[*symbols.Symbol]constructorSlots),
-		members:               make(map[memberKey][]*symbols.Symbol),
-		shapes:                make(map[*symbols.Symbol][]ShapeFeature),
-		bodyApplications:      make(map[*ast.BodyExpr]bodyApplication),
-		bodyIndexed:           make(map[*symbols.Scope]bool),
-		assumedSupers:         make(map[*symbols.Symbol]assumedSupertypes),
-		implicitRels:          make(map[*symbols.Symbol][]*symbols.Symbol),
-		memberships:           make(map[*symbols.Symbol][]*symbols.Symbol),
-		synthesized:           make(map[*symbols.Symbol][]*symbols.Symbol),
-		ownedAnnotations:      make(map[*symbols.Symbol][]*symbols.Symbol),
-		annotatingRels:        make(map[*symbols.Symbol][]*symbols.Symbol),
-		ownedImports:          make(map[*symbols.Symbol][]*symbols.Symbol),
-		rootNamespaces:        make(map[string]*symbols.Symbol),
+		redefined:                 make(map[*symbols.Symbol][]*symbols.Symbol),
+		computingRedefined:        make(map[*symbols.Symbol]int),
+		computingDerivedFeaturing: make(map[*symbols.Symbol]int),
+		redefLoss:                 make(map[*symbols.Symbol]*inheritanceLoss),
+		redefOwn:                  make(map[*symbols.Symbol]*ownRedefinitions),
+		walkingLoss:               make(map[*symbols.Symbol]int),
+		redefClosure:              make(map[*symbols.Symbol]map[*symbols.Symbol]bool),
+		restatesFrameRoot:         make(map[*symbols.Symbol]bool),
+		restatesReferenceRoot:     make(map[*symbols.Symbol]bool),
+		computingRedefClosure:     make(map[*symbols.Symbol]bool),
+		unique:                    make(map[*symbols.Symbol]bool),
+		readOnly:                  make(map[*symbols.Symbol]ReadOnly),
+		paramRanges:               make(map[*symbols.Symbol]Range),
+		ctorSlots:                 make(map[*symbols.Symbol]constructorSlots),
+		members:                   make(map[memberKey][]*symbols.Symbol),
+		shapes:                    make(map[*symbols.Symbol][]ShapeFeature),
+		bodyApplications:          make(map[*ast.BodyExpr]bodyApplication),
+		bodyIndexed:               make(map[*symbols.Scope]bool),
+		assumedSupers:             make(map[*symbols.Symbol]assumedSupertypes),
+		implicitRels:              make(map[*symbols.Symbol][]*symbols.Symbol),
+		memberships:               make(map[*symbols.Symbol][]*symbols.Symbol),
+		synthesized:               make(map[*symbols.Symbol][]*symbols.Symbol),
+		ownedAnnotations:          make(map[*symbols.Symbol][]*symbols.Symbol),
+		annotatingRels:            make(map[*symbols.Symbol][]*symbols.Symbol),
+		ownedImports:              make(map[*symbols.Symbol][]*symbols.Symbol),
+		rootNamespaces:            make(map[string]*symbols.Symbol),
 	}
 	if resolver != nil {
 		resolver.SetModel(m)
@@ -392,6 +417,12 @@ func RelationshipsOf(sym *symbols.Symbol) []*ast.Relationship {
 		return bodyParamRelationships(d, sym.Name)
 	case *ast.SubjectMember:
 		return subjectRelationships(d)
+	case *ast.WhileLoopActionNode:
+		// A `for` variable shares its loop's node, which states the variable's head.
+		if IsLoopVariable(sym) {
+			return d.VariableRelationships
+		}
+		return nil
 	case *ast.AssumeMember:
 		return d.Relationships
 	case *ast.RequireMember:
@@ -448,6 +479,9 @@ func bodyParamRelationships(body *ast.BodyExpr, name string) []*ast.Relationship
 func (m *Model) DirectSupertypes(sym *symbols.Symbol) []*symbols.Symbol {
 	if sym == nil {
 		return nil
+	}
+	if sym.Inclusion != nil {
+		return m.inclusionSupertypes(sym)
 	}
 	defer m.own(sym).LeaveDoc()
 	// An assumption answers every query under it, which it cuts short so nothing is memoized.
@@ -548,6 +582,12 @@ func (m *Model) DirectSupertypes(sym *symbols.Symbol) []*symbols.Symbol {
 		out = append(out, redefined)
 	}
 
+	// A constructor's named argument feature redefines the instantiated type's feature it names (KerML 8.3.4.8.3).
+	if formal, named := m.constructorArgumentFormal(sym); named && formal != nil && !seen[formal] {
+		seen[formal] = true
+		out = append(out, formal)
+	}
+
 	// An untyped parameter of a body a collection function applies is bound to each
 	// element of the collection, so it takes the elements' types (see bodyparam.go).
 	for _, typ := range m.BodyParameterElementTypes(sym) {
@@ -602,6 +642,15 @@ func (m *Model) DirectSupertypes(sym *symbols.Symbol) []*symbols.Symbol {
 		out = append(out, redefined)
 	}
 
+	// A parameter a control action's notation implies redefines the parameter of its role in
+	// each general of the action (see reflective_control_parameters.go).
+	for _, redefined := range m.controlParameterRedefinitions(sym) {
+		if redefined != sym && !seen[redefined] {
+			seen[redefined] = true
+			out = append(out, redefined)
+		}
+	}
+
 	// A declaration in a metadata body redefines the metadata type's feature of
 	// its name (KerML 7.4.7), whose members its own body then redefines in turn.
 	for _, redefined := range m.implicitMetadataBodyRedefinitions(sym) {
@@ -610,6 +659,17 @@ func (m *Model) DirectSupertypes(sym *symbols.Symbol) []*symbols.Symbol {
 		}
 		seen[redefined] = true
 		out = append(out, redefined)
+	}
+
+	// A type argument's parameter is typed by the type written. An expression is typed by its function,
+	// its parameters redefine that function's, and its result specializes what it evaluates to.
+	for _, general := range slices.Concat([]*symbols.Symbol{m.typeArgumentType(sym)}, m.expressionElementGenerals(sym),
+		m.namedArgumentRedefinitions(sym), m.expressionParameterRedefinitions(sym)) {
+		if general == nil || general == sym || seen[general] {
+			continue
+		}
+		seen[general] = true
+		out = append(out, general)
 	}
 
 	// What the declaration's kind implies comes last: the one derivation that resolution,
@@ -1049,7 +1109,7 @@ func (m *Model) FeatureTypeSet(sym *symbols.Symbol) []*symbols.Symbol {
 		return nil
 	}
 	if types := m.TypedFeatureTypes(sym); len(types) > 0 {
-		return types
+		return m.withUntypedResultGenerals(sym, types)
 	}
 	var types []*symbols.Symbol
 	// The definition its kind implies types the usage before the base feature's
@@ -1076,6 +1136,29 @@ func (m *Model) FeatureTypeSet(sym *symbols.Symbol) []*symbols.Symbol {
 		return []*symbols.Symbol{base}
 	}
 	return nil
+}
+
+// withUntypedResultGenerals narrows an expression result's types by those of each untyped feature
+// it specializes: that feature's kind types it, which no typing the result reaches says.
+func (m *Model) withUntypedResultGenerals(sym *symbols.Symbol, types []*symbols.Symbol) []*symbols.Symbol {
+	if sym.Expr == nil || sym.Expr.Role != symbols.ExpressionResult {
+		return types
+	}
+	all := types
+	for _, general := range m.expressionElementGenerals(sym) {
+		if general == nil || general == sym || !general.IsFeature() || len(m.TypedFeatureTypes(general)) > 0 {
+			continue
+		}
+		for _, typ := range m.FeatureTypeSet(general) {
+			if !containsElement(all, typ) {
+				all = append(slices.Clip(all), typ)
+			}
+		}
+	}
+	if len(all) == len(types) {
+		return types
+	}
+	return m.mostSpecificTypes(all)
 }
 
 // TypedFeatureTypes is FeatureTypeSet without the kind's base: the most specific types a

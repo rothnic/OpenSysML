@@ -208,10 +208,11 @@ integer is reported, while `n as Natural` on `attribute n : Natural = 7` keeps `
 as `*`, and whatever that ordering decides is answered, in the operator notation and the function
 notation alike: `* > 1`, `'>'(*, 1)`, `* == *`, `max(*, 1)` (`*`), `min(*, 1)` (`1`), `abs(*)`,
 `ToString(*)` (`"*"`) and unary `+`. Beside a feature the model leaves open, `max(*, u)` is still `*`
-and the ordering stays open. The Kernel Function Library defines no arithmetic result over
-it, so `+`, `-`, `*`, `/`, `%`, `**`, `^`, unary `-`, `..`, `sum` and `product` over `*` are well
-typed — the checker accepts them, as the pilot does — and evaluating one is an error naming the
-operator, as a division by zero is.
+and the ordering stays open. `*` is the positive infinity of KerML's extended numbers and `-*` the
+negative one, below every number: an `Integer`, a `Rational` and a `Real`, but no `Natural`.
+Arithmetic over them answers what the extended reals determine — `* + 1` is `*`, `1 - *` is `-*`,
+`2 / *` is the Rational `0.0`, `(-*) ** 3` is `-*` — and an indeterminate form (`* - *`, `0 * *`, `* / *`,
+`* ** 0`, any `%`) is an error naming it, as a division by zero is.
 
 ```sysml
 sysml> package Budget {
@@ -225,8 +226,12 @@ sysml> %eval Budget::withinLimit
 ✓ Budget::withinLimit
   = true
 
-sysml> %eval * + 1
-error: evaluation failed: type mismatch: operator '+' is not defined for the unbounded value '*': * + 1
+sysml> %eval 1 - *
+✓ 1 - *
+  = -*
+
+sysml> %eval * - *
+error: evaluation failed: arithmetic domain error: * - * is undefined in the extended reals
 ```
 
 **Metadata:** `elem.metadata` is the sequence of metadata annotating `elem`, one object per
@@ -668,11 +673,19 @@ a violation naming the assumption, since the result it denies is true. A plain c
 **An object as a whole:**
 
 `%constraint` and `%requirement` answer one named condition. `%validate <object>` answers every
-assertion about an object the session holds and the objects it holds in turn — each `assert
+assertion about an object the session holds and the objects it holds in turn, the structured
+values of their attributes included — each `assert
 constraint` the carrier's type declares or inherits, each requirement usage it carries, and each
 `satisfy` assertion whose subject is in the tree — one verdict per assertion per object, then
 one about the object itself. The object is an [object reference](04-repl.md#addressing-an-object):
 the name it was instantiated under, an id, or a path into what it holds.
+
+The sweep also follows references. An object a `ref` usage is bound to is validated though the
+object does not hold it, and so is what that object holds and references in turn. Each object is
+checked once, under the first path that reaches it, so two references to one object, or references
+that form a cycle, add no second verdict. A reference that is unbound, or bound to a value rather
+than an object, adds nothing. A subject or a parameter is not followed: it is bound when its
+requirement or behavior is evaluated, not by the object.
 
 ```sysml
 sysml> package Fleet {

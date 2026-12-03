@@ -11,6 +11,7 @@ import (
 	"github.com/Open-MBEE/OpenSysML/internal/ir/program"
 	"github.com/Open-MBEE/OpenSysML/internal/semantic/symbols"
 	"github.com/Open-MBEE/OpenSysML/internal/syntax/ast"
+	"github.com/Open-MBEE/OpenSysML/internal/syntax/diag"
 	"github.com/Open-MBEE/OpenSysML/internal/syntax/source"
 )
 
@@ -58,7 +59,7 @@ func recordDrawn(drawn map[symbols.ElementKey]*Node) func(*symbols.Symbol, *Node
 
 // notShown is the notice for an exposed element a rendering of a kind does not draw.
 func notShown(r *Renderer, elem *symbols.Symbol, what, rendering string) string {
-	return fmt.Sprintf("%s %s is no %s; %s %s rendering does not show it", declKind(elem), r.notationName(elem), what, article(rendering), rendering)
+	return fmt.Sprintf("%s %s is no %s; %s %s rendering does not show it", declKind(elem), r.notationName(elem), what, diag.IndefiniteArticle(rendering), rendering)
 }
 
 // rootsByOwner groups the roots whose kind isRoot by the nearest owner (kind isOwner) declaring
@@ -87,7 +88,7 @@ func rootsByOwner(roots map[*symbols.Symbol]*Node, isRoot, isOwner func(symbols.
 }
 
 // renderState builds one state machine or state node with shared IDs.
-func (r *Renderer) renderState(view *symbols.Symbol, elem *symbols.Symbol, ids *nodeIDs, out *Rendering,
+func (r *Renderer) renderState(view, elem *symbols.Symbol, ids *nodeIDs, out *Rendering,
 	record func(*symbols.Symbol, *Node)) *Node {
 	if elem.Kind != symbols.SymbolStateDef && elem.Kind != symbols.SymbolStateUsage {
 		out.Notices = append(out.Notices, notShown(r, elem, "state machine", "state"))
@@ -786,7 +787,7 @@ func calculation(sym *symbols.Symbol) bool {
 }
 
 // renderAction builds one action graph with shared IDs.
-func (r *Renderer) renderAction(view *symbols.Symbol, elem *symbols.Symbol, ids *nodeIDs, out *Rendering,
+func (r *Renderer) renderAction(view, elem *symbols.Symbol, ids *nodeIDs, out *Rendering,
 	record func(*symbols.Symbol, *Node)) (*Node, bool) {
 	if !behaviorKind(elem.Kind) {
 		out.Notices = append(out.Notices, notShown(r, elem, "action", "action"))
@@ -970,7 +971,7 @@ func (r *Renderer) flowNodes(subject actionSubject, graph *lower.ActionGraph, fr
 			r.flowNodes(bodySubject, body.block.Graph, section, r.declaredSymbol(subject.elem, node), d, depth+1)
 		}
 	}
-	r.laneNodes(frame, first, elements, subject.context, ids)
+	r.laneNodes(subject, frame, first, elements, ids, out)
 	r.actionEdges(subject, graph, nodes, out)
 	r.bindingEdges(subject, graph, frame, nodes, drawn, out)
 }
@@ -1094,8 +1095,8 @@ func (r *Renderer) bindingEdges(subject actionSubject, graph *lower.ActionGraph,
 			continue
 		}
 		seen[decl] = true
-		at, atPin := bindingPin(nodes, drawn, binding.AtNode(), binding.NodeID, binding.PathDecls(), binding.Pin, root, "")
-		other, otherPin := bindingPin(nodes, drawn, binding.OtherAtNode(), binding.OtherNodeID, binding.OtherPathDecls(), binding.OtherPin, root, binding.OtherParameter)
+		at, atPin := bindingPin(nodes, drawn, bindingEnd{named: binding.AtNode(), at: binding.NodeID, path: binding.PathDecls(), pin: binding.Pin}, root)
+		other, otherPin := bindingPin(nodes, drawn, bindingEnd{named: binding.OtherAtNode(), at: binding.OtherNodeID, path: binding.OtherPathDecls(), pin: binding.OtherPin, parameter: binding.OtherParameter}, root)
 		if at == nil || other == nil {
 			continue
 		}
@@ -1116,11 +1117,21 @@ func (r *Renderer) bindingEdges(subject actionSubject, graph *lower.ActionGraph,
 	}
 }
 
+// bindingEnd is one end of a binding: whether it names a node, that node, the path into a nested
+// flow, its pin, and the frame parameter it is at otherwise.
+type bindingEnd struct {
+	named          bool
+	at             program.NodeID
+	path           []ast.Node
+	pin, parameter string
+}
+
 // bindingPin is the drawn node and pin a binding end is at: the node the end
 // names, reached through path where it reaches into a nested flow, else the
 // frame's pin named parameter; nil for an end at no drawn pin, which no edge
 // can attach to.
-func bindingPin(nodes map[program.NodeID]*Node, drawn map[ast.Node]*Node, named bool, at program.NodeID, path []ast.Node, pin string, root *Node, parameter string) (*Node, string) {
+func bindingPin(nodes map[program.NodeID]*Node, drawn map[ast.Node]*Node, end bindingEnd, root *Node) (*Node, string) {
+	named, at, path, pin, parameter := end.named, end.at, end.path, end.pin, end.parameter
 	node := root
 	if named {
 		var ok bool
@@ -1237,6 +1248,10 @@ func (r *Renderer) inheritedPorts(elem *symbols.Symbol, node ast.Node, id string
 	for _, member := range r.model.MembersOf(sym) {
 		usage, ok := member.Decl.(*ast.Usage)
 		if !ok || !lower.DeclaresNodeFeature(usage) || usage.Direction == ast.DirNone && !usage.IsResult {
+			continue
+		}
+		// A control node is drawn by its notation, whose rows stand for the parameters of its kind.
+		if r.model.IsControlKindMember(sym, member) {
 			continue
 		}
 		if usage.IsResult {

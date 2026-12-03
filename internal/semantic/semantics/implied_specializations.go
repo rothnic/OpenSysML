@@ -12,6 +12,9 @@ func (m *Model) ImpliedSpecializations(sym *symbols.Symbol) []*symbols.Symbol {
 	if sym == nil {
 		return nil
 	}
+	if sym.Inclusion != nil {
+		return m.inclusionGenerals(sym)
+	}
 	defer m.own(sym).LeaveDoc()
 	if cached, ok := m.impliedSpecializations[sym]; ok {
 		return cached
@@ -19,14 +22,35 @@ func (m *Model) ImpliedSpecializations(sym *symbols.Symbol) []*symbols.Symbol {
 	m.resolver.Enter()
 	// The candidates are what inheritance reads for the kind and ImplicitSubsettings for the position.
 	candidates := slices.Clone(m.ImplicitGenerals(sym))
+	add := func(generals []*symbols.Symbol) {
+		for _, general := range generals {
+			if general != nil && general != sym && !slices.Contains(candidates, general) {
+				candidates = append(candidates, general)
+			}
+		}
+	}
+	add(m.impliedFeatureGenerals(sym))
+	// The chain a value or a chain expression's result is reached through stands for the feature it ends at.
+	if chain := m.impliedSubsettedChain(sym); chain != nil {
+		ends := m.DirectSupertypes(chain)
+		reached := append(slices.Clone(ends), m.FeatureValueGeneral(sym))
+		reached = append(reached, m.expressionElementGenerals(sym)...)
+		candidates = slices.DeleteFunc(candidates, func(general *symbols.Symbol) bool { return slices.Contains(reached, general) })
+		candidates = append(candidates, chain)
+	}
+	// checkFeatureCrossingSpecialization: the CrossSubsetting of an end owning a cross feature.
+	if chain := m.ImpliedCrossedChain(sym); chain != nil {
+		candidates = append(candidates, chain)
+	}
+	// The ReferenceSubsetting of a source end written without one (checkTransitionUsageSuccessionSourceSpecialization, a `then`).
+	if source := m.impliedSuccessionSourceEnd(sym); source != nil {
+		candidates = append(candidates, source)
+	}
+	// What is left of the supertypes is what the declaration states.
 	declared := slices.DeleteFunc(slices.Clone(m.DirectSupertypes(sym)), func(super *symbols.Symbol) bool {
 		return slices.Contains(candidates, super)
 	})
-	for _, general := range m.ImplicitSubsettings(sym) {
-		if !slices.Contains(candidates, general) {
-			candidates = append(candidates, general)
-		}
-	}
+	add(m.ImplicitSubsettings(sym))
 	out := m.withoutRedundant(sym, candidates, declared)
 	if m.resolver.Leave() {
 		journal(m, m.impliedSpecializations, sym, sym.Decl)
@@ -121,4 +145,14 @@ func (m *Model) subsetsByPosition(sym, general *symbols.Symbol) bool {
 		}
 	}
 	return false
+}
+
+// impliedFeatureGenerals returns the generals DirectSupertypes derives for a feature from where it stands
+// (KerML Table 9; SysML Table 32): an end's participant, a cross feature's types, a value, a variation.
+func (m *Model) impliedFeatureGenerals(sym *symbols.Symbol) []*symbols.Symbol {
+	redefines := len(m.implicitEndRedefinitions(sym)) > 0 || declaresRedefinition(sym)
+	out := []*symbols.Symbol{m.implicitEndParticipant(sym, redefines)}
+	out = append(out, m.implicitCrossFeatureGenerals(sym)...)
+	out = append(out, m.FeatureValueGeneral(sym), m.VariationPointOwning(sym))
+	return append(out, m.expressionElementGenerals(sym)...)
 }

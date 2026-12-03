@@ -4,47 +4,71 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Open-MBEE/OpenSysML/internal/translate/convert"
 	"github.com/Open-MBEE/OpenSysML/internal/translate/migrate"
-	"github.com/Open-MBEE/OpenSysML/tests/testutil/gobuild"
 )
 
-var (
-	buildOnce sync.Once
-	builtCLI  string
-	buildErr  error
-	// cliBuildFlags are extra `go build` flags for the binary, as a tagged test build's tags.
-	cliBuildFlags []string
-)
+// cliBuildFlags are extra `go build` flags for the binary, as a tagged test build's tags.
+var cliBuildFlags []string
+
+// needs skips a test of feature groups the build under test leaves out; re_test.go
+// holds what such a build answers instead.
+func needs(t *testing.T, groups ...*feature) {
+	t.Helper()
+	for _, group := range groups {
+		if !group.linked {
+			t.Skipf("built without %s", group.name)
+		}
+	}
+}
+
+// leftOut reports whether a command line uses a flag, a flag value or a marker
+// of a feature group the build under test leaves out.
+func leftOut(args ...string) bool {
+	line := strings.Join(args, " ")
+	for _, group := range features {
+		if group.linked {
+			continue
+		}
+		if group.mentionedIn(line) {
+			return true
+		}
+		for name, values := range group.values {
+			for i, arg := range args[:max(len(args)-1, 0)] {
+				if arg == "-"+name && slices.Contains(values, args[i+1]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// needsArgs skips a case whose command line a build without a feature group refuses.
+func needsArgs(t *testing.T, args ...string) {
+	t.Helper()
+	if leftOut(args...) {
+		t.Skipf("the build leaves out a feature group of %v", args)
+	}
+}
 
 // buildCLI builds the sysml binary once per test binary so the tests exercise the
 // real command line, flag parsing included.
 func buildCLI(t *testing.T) string {
 	t.Helper()
-	buildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "sysml-build")
-		if err != nil {
-			buildErr = err
-			return
-		}
-		builtCLI = filepath.Join(dir, "sysml")
-		build := exec.Command("go", gobuild.Args(builtCLI, cliBuildFlags...)...)
-		if out, err := build.CombinedOutput(); err != nil {
-			buildErr = fmt.Errorf("go build: %v\n%s", err, out)
-		}
-	})
-	if buildErr != nil {
-		t.Fatalf("building sysml: %v", buildErr)
+	path, err := testBuilds.Build("sysml", ".", cliBuildFlags...)
+	if err != nil {
+		t.Fatalf("building sysml: %v", err)
 	}
-	return builtCLI
+	return path
 }
 
 const sampleModel = `package Demo {
@@ -271,6 +295,7 @@ func TestConvertErrors(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			needsArgs(t, tc.args...)
 			cmd := exec.Command(binary, tc.args...)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
@@ -299,6 +324,7 @@ func TestConvertIDFormMisuse(t *testing.T) {
 		"with migrate":          {model, "-from", "xmi", "-migrate", "sysml", "-id", "uuid"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			needsArgs(t, args...)
 			res := runCommand(t, exec.Command(binary, args...))
 			if res.status != 2 || !strings.Contains(res.stderr, "-id") {
 				t.Errorf("%v: status %d, stderr:\n%s", args, res.status, res.stderr)
@@ -437,6 +463,7 @@ func run(t *testing.T, binary string, args ...string) string {
 // target. -convert refuses the v1 model with the -migrate run that handles it,
 // and -migrate refuses a v2 model with the -convert run.
 func TestMigrateMigratesXMI(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	xmi := filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "vehicle.xmi")
@@ -569,6 +596,7 @@ const toolOnlyXMI = `<?xml version="1.0" encoding="UTF-8"?>
 // A migration that writes no element of a document holding some says so ahead
 // of its summary and exits 3, the output and the report written all the same.
 func TestMigrateThatWritesNothingExitsPartial(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	xmi := writeModel(t, dir, "mockup.xmi", toolOnlyXMI)
@@ -594,6 +622,7 @@ func TestMigrateThatWritesNothingExitsPartial(t *testing.T) {
 }
 
 func TestLoadingXMIDirectlyPointsAtMigration(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	xmi := filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "vehicle.xmi")
 	for _, args := range [][]string{
@@ -609,6 +638,7 @@ func TestLoadingXMIDirectlyPointsAtMigration(t *testing.T) {
 }
 
 func TestMigrationReportRefusedBeforeEveryMode(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.sysml")
@@ -624,6 +654,9 @@ func TestMigrationReportRefusedBeforeEveryMode(t *testing.T) {
 		{model, "-render-all", filepath.Join(dir, "views"), "-migration-report", report},
 		{model, "-render-documents", filepath.Join(dir, "docs"), "-migration-report", report},
 	} {
+		if leftOut(args...) {
+			continue
+		}
 		res := runCommand(t, exec.Command(binary, args...))
 		if res.status != 2 || !strings.Contains(res.stderr, "-migration-report accompanies -migrate") {
 			t.Errorf("%v: status %d, stderr:\n%s", args[1:], res.status, res.stderr)
@@ -661,6 +694,7 @@ func danglingLink(t *testing.T, dir, name, target string) string {
 // TestConvertLayoutAugment migrates the layout fixture with its MTIP export:
 // the views carry the export's geometry as DiagramLayout metadata.
 func TestConvertLayoutAugment(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	xmi := filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "layout.xmi")
 	layout := filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "layout.layout.xml")
@@ -688,6 +722,7 @@ func TestConvertLayoutAugment(t *testing.T) {
 // against -image-base-url in a migration, refuses the flag on unmigrated
 // input, and refuses a base that is not an absolute http(s) URL.
 func TestConvertImageBaseURL(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	data, err := os.ReadFile(filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "documents.xmi"))
@@ -735,6 +770,7 @@ func TestConvertImageBaseURL(t *testing.T) {
 // migration's image files beside the model the link resolves to, and -o
 // naming a directory fails rather than scattering images into its parent.
 func TestConvertImagesLandBesideResolvedOutput(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	model := filepath.Join(dir, "documents.mdzip")
@@ -778,6 +814,7 @@ func TestConvertImagesLandBesideResolvedOutput(t *testing.T) {
 // destination can take leaves neither report nor results behind: stdout and a
 // directory -o are refused before the sidecars are written.
 func TestMigrateRefusedDestinationWritesNoSidecars(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	model := filepath.Join(dir, "documents.mdzip")
@@ -856,6 +893,7 @@ func documentsMdzip(t *testing.T) []byte {
 // TestConvertImageSidecarCollision refuses to write a migration image over a
 // path the run already uses, here the input model itself.
 func TestConvertImageSidecarCollision(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "images"), 0o755); err != nil {
@@ -881,6 +919,7 @@ func TestConvertImageSidecarCollision(t *testing.T) {
 // TestConvertImageSidecarIsTheModel refuses a -o an image would land on,
 // here through an images/ link back to the model's directory.
 func TestConvertImageSidecarIsTheModel(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	dir := t.TempDir()
 	model := filepath.Join(dir, "documents.mdzip")
@@ -1039,6 +1078,7 @@ func TestConvertImageFailureKeepsModel(t *testing.T) {
 // TestStrictConvertWritesNoExtensionNotation runs a strict migration through
 // the command line: no OpenSysML extension statement is written.
 func TestStrictConvertWritesNoExtensionNotation(t *testing.T) {
+	needs(t, v1Feature)
 	binary := buildCLI(t)
 	xmi := filepath.Join("..", "..", "tests", "migrate", "testdata", "xmi", "plant_states.xmi")
 	out := run(t, binary, xmi, "-strict", "-migrate", "sysml", "-from", "xmi")
@@ -1082,5 +1122,45 @@ func TestConvertFMUOverTheArchive(t *testing.T) {
 	}
 	if got, err := os.ReadFile(fmu); err != nil || !bytes.Equal(got, buf.Bytes()) {
 		t.Fatalf("the FMU archive was modified (err %v)", err)
+	}
+}
+
+// An FMU is converted through the notation, so its interchange form carries uuid ids.
+func TestConvertFMUInterchangeIDsAreUUIDs(t *testing.T) {
+	binary := buildCLI(t)
+	dir := t.TempDir()
+	fmu := filepath.Join(dir, "model.fmu")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	entry, err := zw.Create("modelDescription.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(`<fmiModelDescription fmiVersion="2.0" modelName="M" guid="{m}"><ModelVariables/></fmiModelDescription>`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fmu, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "model.json")
+	if out, err := exec.Command(binary, fmu, "-convert", "api-json", "-interchange", "-o", outPath).CombinedOutput(); err != nil {
+		t.Fatalf("%v:\n%s", err, out)
+	}
+	written, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := regexp.MustCompile(`"@id": "([^"]*)"`).FindAllSubmatch(written, -1)
+	uuid := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	if len(ids) == 0 {
+		t.Fatalf("no element:\n%s", written)
+	}
+	for _, id := range ids {
+		if !uuid.Match(id[1]) {
+			t.Fatalf("@id %q is no uuid", id[1])
+		}
 	}
 }

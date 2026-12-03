@@ -132,7 +132,8 @@ func (t *Table) EffectiveName(node ast.Node) Name {
 	default:
 		return Name{}
 	}
-	if sym := t.declSym[node]; sym != nil && sym.IsFeature() && t.model != nil {
+	// An action node's parameter is identified by position: the redefinition naming it is an implied one.
+	if sym := t.declSym[node]; sym != nil && sym.IsFeature() && t.model != nil && !t.model.NamedByNodeParameterRole(sym) {
 		name, named := t.model.EffectiveNamed(sym)
 		return Name{Text: name, Named: named}
 	}
@@ -154,19 +155,11 @@ func (t *Table) collect(members []ast.Node, owner, position string) error {
 			last, beforeLast = node, last
 		}
 		prev = node
-		if _, done := node.(*ast.FinalNode); done && i+1 < len(kept) {
-			if next, _ := UnwrapMember(kept[i+1]); next != nil {
-				if edge, ok := next.(*ast.SuccessionEdge); ok && edge.TargetMember == node {
-					t.Absorbed[node] = true
-				}
-			}
+		if i+1 < len(kept) {
+			t.absorbFinal(node, kept[i+1])
 		}
 		declared, children := DeclaredNameAndMembers(node)
-		for _, child := range children {
-			if edge, ok := child.(*ast.SuccessionEdge); ok && ast.IsStateTargetTransition(node, edge) {
-				t.TargetTransitions[edge] = true
-			}
-		}
+		t.markTargetTransitions(node, children)
 		name := t.EffectiveName(node)
 		fqn := Qualify(owner, name, i)
 		if fqn == "" {
@@ -185,17 +178,12 @@ func (t *Table) collect(members []ast.Node, owner, position string) error {
 		if positional != fqn {
 			t.Positional[node] = positional
 		}
-		// A trigger's payload is a parameter of the transition's trigger action.
-		if transition, ok := node.(*ast.TransitionMember); ok {
-			if payload := TriggerPayload(t.file, transition); payload != nil && payload == transition.Trigger {
-				t.FQN[payload] = Qualify(fqn+"::"+TriggerSegment, ParamName(payload), 0)
-			}
-		}
+		t.nameTriggerPayload(node, fqn)
 		t.Declared[fqn] = true
 		if err := t.collect(children, fqn, positional); err != nil {
 			return err
 		}
-		if err := t.collectPrefixes(node, fqn, len(t.Kept(children))); err != nil {
+		if err := t.collectPrefixes(node, fqn, t.PrefixIndex(node)); err != nil {
 			return err
 		}
 		t.collectCrossFeature(node, fqn)
@@ -204,6 +192,37 @@ func (t *Table) collect(members []ast.Node, owner, position string) error {
 		}
 	}
 	return nil
+}
+
+// absorbFinal records a final node the member after it, a succession targeting it, absorbs.
+func (t *Table) absorbFinal(node, following ast.Node) {
+	if _, done := node.(*ast.FinalNode); !done {
+		return
+	}
+	next, _ := UnwrapMember(following)
+	if edge, ok := next.(*ast.SuccessionEdge); ok && edge.TargetMember == node {
+		t.Absorbed[node] = true
+	}
+}
+
+// markTargetTransitions records the successions among node's children that are transitions targeting a state.
+func (t *Table) markTargetTransitions(node ast.Node, children []ast.Node) {
+	for _, child := range children {
+		if edge, ok := child.(*ast.SuccessionEdge); ok && ast.IsStateTargetTransition(node, edge) {
+			t.TargetTransitions[edge] = true
+		}
+	}
+}
+
+// nameTriggerPayload names a transition's trigger payload: a parameter of the transition's trigger action.
+func (t *Table) nameTriggerPayload(node ast.Node, fqn string) {
+	transition, ok := node.(*ast.TransitionMember)
+	if !ok {
+		return
+	}
+	if payload := TriggerPayload(t.file, transition); payload != nil && payload == transition.Trigger {
+		t.FQN[payload] = Qualify(fqn+"::"+TriggerSegment, ParamName(payload), 0)
+	}
 }
 
 // sequence records what a `then` at node sequences from (Preceding) and, for a
@@ -290,6 +309,41 @@ func (t *Table) CrossFeatureIndex(u *ast.Usage) int {
 		}
 	}
 	return index
+}
+
+// PrefixIndex is the position a declaration's first `#M` prefix annotation takes among the members it
+// owns: after its kept members, and after the arguments a send node owns as parameters before them.
+func (t *Table) PrefixIndex(node ast.Node) int {
+	_, children := DeclaredNameAndMembers(node)
+	index := len(t.Kept(children))
+	if usage, ok := node.(*ast.Usage); ok {
+		if send, ok := NodeStatement(usage).(*ast.SendStatement); ok {
+			_, written := SendArguments(send)
+			for _, stated := range written {
+				if stated {
+					index++
+				}
+			}
+		}
+	}
+	return index
+}
+
+// SendArguments are a send's payload, sender and receiver in parameter order, and which of the three slots
+// its head states: a `to` alone states an empty sender slot (SysML.xtext SendNode, SenderReceiverPart).
+func SendArguments(send *ast.SendStatement) (arguments [3]ast.Node, written [3]bool) {
+	arguments[0], written[0] = send.Message, true
+	switch {
+	case send.IsVia:
+		arguments[1], written[1] = send.Target, true
+		if send.Receiver != nil {
+			arguments[2], written[2] = send.Receiver, true
+		}
+	case send.Target != nil:
+		written[1] = true
+		arguments[2], written[2] = send.Target, true
+	}
+	return arguments, written
 }
 
 // collectPrefixes names a declaration's `#M` prefix annotations, which take the

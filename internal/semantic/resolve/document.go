@@ -346,7 +346,7 @@ func (r *Resolver) resolveBehaviorDecl(scope *symbols.Scope, decl ast.Node) bool
 		// than at lowering, which consumes what this resolved.
 		// The guard, effect and body resolve against the parameters the
 		// transition's call trigger declares, which live in a scope of their own.
-		r.ResolveEndpoint(scope, d.Source)
+		r.ResolveTransitionSource(scope, d)
 		r.ResolveEndpoint(scope, d.Target)
 		r.resolveTrigger(scope, d.Trigger)
 		if d.Via != nil {
@@ -388,17 +388,16 @@ func (r *Resolver) resolveBehaviorDecl(scope *symbols.Scope, decl ast.Node) bool
 		r.resolveExpr(scope, d.ActionRef)
 		return true
 	case *ast.WhileLoopActionNode:
-		// The loop owns its body's declarations, and its condition is checked
-		// against them: `loop { action charging; } until charging.done`. The
-		// collection a `for` loop iterates over is evaluated before the loop is
-		// entered, so it resolves outside the body.
+		// The loop's condition is checked against its body's declarations (`loop { action charging; }
+		// until charging.done`); a `for` collection and variable type resolve outside the body.
 		body := scope
 		if child := r.childScope(scope, d); child != nil {
 			body = child
 		}
+		r.resolveRelationships(scope, d, d.VariableRelationships)
 		r.resolveExpr(scope, d.Collection)
-		r.resolveExpr(body, d.Condition)
-		r.resolveExpr(body, d.Until)
+		r.resolveExpr(body.LoopGuard(), d.Condition)
+		r.resolveExpr(body.LoopGuard(), d.Until)
 		r.walkMembers(body, d.Body)
 		return true
 	case *ast.IfActionNode:
@@ -492,34 +491,6 @@ func (r *Resolver) resolveTrigger(scope *symbols.Scope, trigger ast.Node) {
 	default:
 		r.resolveExpr(scope, trigger)
 	}
-}
-
-// ParameterizedByName reports whether sym is a case or requirement — including
-// a concern or viewpoint, which are requirements — whose subject, actors and
-// stakeholders redefine the inherited ones by name (SysML 7.18.4, 7.19.4). That
-// is not modelled and not distinguishable from an ordinary feature here, so the
-// conflict rule skips such a body entirely.
-func ParameterizedByName(sym *symbols.Symbol) bool {
-	if sym.Recorded() {
-		return sym.Facts.Modifiers.Has(symbols.ModParameterizedByName)
-	}
-	switch decl := sym.Decl.(type) {
-	case *ast.Usage:
-		switch decl.Kind {
-		case ast.UsageRequirement, ast.UsageSatisfy, ast.UsageConcern,
-			ast.UsageFramedConcern, ast.UsageViewpoint,
-			ast.UsageCase, ast.UsageAnalysisCase,
-			ast.UsageVerificationCase, ast.UsageUseCase:
-			return true
-		}
-	case *ast.Definition:
-		switch decl.Kind {
-		case ast.DefRequirement, ast.DefConcern, ast.DefViewpoint, ast.DefCase,
-			ast.DefAnalysisCase, ast.DefVerificationCase, ast.DefUseCase:
-			return true
-		}
-	}
-	return false
 }
 
 // childScope finds the child scope whose node is decl.
@@ -844,7 +815,7 @@ func namesDecl(qn *ast.QualifiedName, decl ast.Node) bool {
 
 // resolveCondition resolves the condition expression of the require/assume
 // member decl; a lone name is the reference form, so it resolves as one.
-func (r *Resolver) resolveCondition(scope *symbols.Scope, decl ast.Node, expr ast.Node) {
+func (r *Resolver) resolveCondition(scope *symbols.Scope, decl, expr ast.Node) {
 	if ref := ast.ConditionReference(decl); ref != nil {
 		r.resolveTarget(scope, ref, referenceFilter(decl, ref))
 		return
@@ -1955,13 +1926,8 @@ func (r *Resolver) getUsageType(scope *symbols.Scope, usage *ast.Usage) *symbols
 // declared specialization, direction or `default`, the usage specializes its value's result (KerML
 // 1.0 §8.3.3.3.4 checkFeatureValuationSpecialization; a behavior's `T(…)` and `new T(…)` instance T).
 func (r *Resolver) valueType(scope *symbols.Scope, usage *ast.Usage) *symbols.Symbol {
-	if usage.Value == nil || usage.ValueIsDefault || usage.Direction != ast.DirNone || r.valuesInProgress[usage] {
+	if !ValuationSpecializes(usage) || r.valuesInProgress[usage] {
 		return nil
-	}
-	for _, rel := range usage.Relationships {
-		if rel != nil && specializationKind(rel.Kind) {
-			return nil
-		}
 	}
 	r.valuesInProgress[usage] = true
 	defer delete(r.valuesInProgress, usage)
@@ -2053,4 +2019,18 @@ func specializationKind(k ast.RelationshipKind) bool {
 		return true
 	}
 	return false
+}
+
+// ValuationSpecializes reports whether usage specializes the result of its value: it has one that
+// is no `default`, and declares no specialization or direction (KerML checkFeatureValuationSpecialization).
+func ValuationSpecializes(usage *ast.Usage) bool {
+	if usage == nil || usage.Value == nil || usage.ValueIsDefault || usage.Direction != ast.DirNone {
+		return false
+	}
+	for _, rel := range usage.Relationships {
+		if rel != nil && specializationKind(rel.Kind) {
+			return false
+		}
+	}
+	return true
 }

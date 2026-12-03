@@ -52,6 +52,11 @@ type Instance struct {
 	owner        *Instance
 	ownerFeature string
 
+	// performance is the action node performance this object is, nil for any other;
+	// performed marks an object an action's or a node's performance runs or ran as.
+	performance *actionFrame
+	performed   bool
+
 	// explicit marks an object a caller asked for by name, which stands on its
 	// own even where its usage is a feature of a type.
 	explicit bool
@@ -213,6 +218,23 @@ func (ctx *Context) noValueError(val Value, node ast.Node) *NoValueError {
 // naming the usage or a feature path under it reads this object as it was run.
 func (ctx *Context) Instantiate(sym *symbols.Symbol) (*Instance, error) {
 	return ctx.InstantiateRead(sym, nil)
+}
+
+// InstantiateWhole is InstantiateRead kept whole or not at all: a failure restores
+// the context to where it stood, undoing what the older objects the creation
+// reached did and what the trace recorded.
+func (ctx *Context) InstantiateWhole(sym *symbols.Symbol, read func(*Instance) error) (*Instance, error) {
+	before, err := ctx.snapshotScoped()
+	if err != nil {
+		return nil, err
+	}
+	defer before.Release()
+	inst, err := ctx.InstantiateRead(sym, read)
+	if err != nil {
+		before.Restore()
+		return nil, err
+	}
+	return inst, nil
 }
 
 // InstantiateRead is Instantiate with read run over the new object before it is
@@ -905,6 +927,51 @@ func (inst *Instance) GetFeatureValue(ctx *Context, name string) (*FeatureValue,
 	return inst.getFeatureValue(ctx, name, nil)
 }
 
+// Probe previews one read and undoes what it materializes, writes or starts.
+// fn must copy any value it keeps before the probe ends.
+func (ctx *Context) Probe(fn func() error) error {
+	if ctx == nil || fn == nil {
+		return fmt.Errorf("%w: probing a read needs a context and reader", ErrNoSuchFeature)
+	}
+	end := ctx.beginProbe()
+	defer end()
+	return fn()
+}
+
+// ProbeEvidence previews a read on an independent budget, undoing what it
+// materializes or writes; nested runtime calls share it until the probe ends.
+func (ctx *Context) ProbeEvidence(fn func() error) error {
+	if ctx == nil || fn == nil {
+		return fmt.Errorf("%w: probing evidence needs a context and reader", ErrNoSuchFeature)
+	}
+	outer := ctx.run
+	ctx.run = ctx.newEvidenceRunState()
+	end := ctx.beginProbe()
+	defer func() {
+		end()
+		ctx.run = outer
+	}()
+	return fn()
+}
+
+// ProbeFeatureValue previews a feature read and undoes what it materializes,
+// writes or starts. use must copy any value it keeps before the probe ends.
+func (ctx *Context) ProbeFeatureValue(inst *Instance, name string, use func(Value) error) error {
+	if ctx == nil || inst == nil || use == nil {
+		return fmt.Errorf("%w: probing a feature needs a context, object and reader", ErrNoSuchFeature)
+	}
+	return ctx.Probe(func() error {
+		fv, err := inst.GetFeatureValue(ctx, name)
+		if err != nil {
+			return err
+		}
+		if fv == nil {
+			return nil
+		}
+		return use(fv.HeldValue())
+	})
+}
+
 // openPopulation is where a read that stops short of making up a collection's lower bound
 // leaves what it certainly holds: its subsetters' values, and the fewest an open one holds.
 type openPopulation struct {
@@ -1107,6 +1174,7 @@ func (ctx *Context) adoptOccurrenceWrite(inst *Instance, fv *FeatureValue) {
 			exec.mirrorOccurrenceWrite(fv)
 		}
 	}
+	ctx.adoptPerformanceWrite(inst, fv)
 	if mirrored {
 		ctx.noteStateDataWrite()
 	}
@@ -1259,7 +1327,12 @@ func (inst *Instance) materializeIntrinsic(ctx *Context, fv *FeatureValue, name 
 	if ctx.valueBinds(fv.Feature) && !(fv.Feature.YieldsToBinding && ctx.bindingDeclaredFor(inst, name)) {
 		return inst.materializeDerived(ctx, fv, name)
 	}
+	return inst.materializeUnvalued(ctx, fv, name, open)
+}
 
+// materializeUnvalued is materializeIntrinsic for a feature no value of its own populates: it holds
+// what the model contributes to it, else the objects or values its declaration gives it.
+func (inst *Instance) materializeUnvalued(ctx *Context, fv *FeatureValue, name string, open *openPopulation) (*FeatureValue, error) {
 	// A collection an optional feature subsets fills its objects: it is read first.
 	if err := ctx.materializeSubsettedCollections(inst, fv); err != nil {
 		return nil, err
@@ -1981,7 +2054,7 @@ func (ctx *Context) evalFeatureValueDefault(inst *Instance, fv *FeatureValue, na
 	}
 	scope := ctx.defaultScope(inst, fv)
 	ec := NewEvalContextIn(ctx, scope, ctx.bindingContext(inst, fv.Feature))
-	if isBehaviorDefKind(inst.Type.Kind) {
+	if inst.Type.Kind.IsBehaviorDef() {
 		// A feature default of a behavior def is evaluated on the def's
 		// occurrence, which the instance being evaluated is.
 		ec.occurrence = inst

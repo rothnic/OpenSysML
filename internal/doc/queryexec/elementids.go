@@ -40,6 +40,12 @@ type ElementIDReader interface {
 // Multiplicity under: the property it states, as the declared range is.
 const defaultMultiplicitySlot = "multiplicity"
 
+// loopVariableSlot is the slot the conversion mints a `for` loop's variable under.
+const loopVariableSlot = "loopVariable"
+
+// loopBodySlot is the slot the conversion files a loop's body at.
+const loopBodySlot = "loopBody"
+
 // defaultMultiplicityOwner is the node of the usage whose implicit [1..1] sym
 // states (semantics.DefaultMultiplicityMember), by its span when the usage is a record.
 func defaultMultiplicityOwner(sym *symbols.Symbol) (ast.Node, bool) {
@@ -138,6 +144,41 @@ func rangeBoundSlot(sym *symbols.Symbol) (ast.Node, string, bool) {
 	return owner.OwnerScope.Owner().Decl, sym.Expr.Slot, true
 }
 
+// nodeParameterSlot is the statement whose parameter or loop body sym is and the slot the
+// conversion files it at: a parameter's own, under those of the parameters nesting it.
+func nodeParameterSlot(sym *symbols.Symbol) (ast.Node, string, bool) {
+	if sym == nil || sym.Expr == nil {
+		return nil, "", false
+	}
+	slot, owner := loopBodySlot, sym.Expr.Owner
+	switch sym.Expr.Role {
+	case symbols.ExpressionLoopBody:
+	default:
+		stated, ok := semantics.NodeParameterSlot(sym)
+		if !ok {
+			return nil, "", false
+		}
+		slot = stated
+		for ; owner != nil; owner = owner.Expr.Owner {
+			nesting, nested := semantics.NodeParameterSlot(owner)
+			if !nested {
+				break
+			}
+			slot = nesting + "." + slot
+		}
+	}
+	if owner == nil || owner.Decl == nil {
+		return nil, "", false
+	}
+	if usage, named := owner.Decl.(*ast.Usage); named {
+		// `action a for …` is the loop: its parts are filed under the statement.
+		if statement := semantics.NodeStatementOf(usage); statement != nil {
+			return statement, slot, true
+		}
+	}
+	return owner.Decl, slot, true
+}
+
 // sendArgumentSlot is the send whose argument parameter sym is and the slot the conversion
 // files it at (`arg%d`, the argument's position: payload, sender, receiver).
 func sendArgumentSlot(sym *symbols.Symbol) (ast.Node, string, bool) {
@@ -222,6 +263,15 @@ func ElementIDOf(read ElementIDReader, idx *symbols.Index, sym *symbols.Symbol) 
 		element, _, err := read.ReadExpressionPart(sym.DocName, target, "chain")
 		return element, err
 	}
+	if statement, slot, ok := nodeParameterSlot(sym); ok {
+		element, _, err := read.ReadExpressionPart(sym.DocName, statement, slot)
+		return element, err
+	}
+	if semantics.IsLoopVariable(sym) {
+		// A `for` variable is minted under its loop, whose node its symbol shares.
+		element, _, err := read.ReadExpressionPart(sym.DocName, sym.Decl, loopVariableSlot)
+		return element, err
+	}
 	if span, slot, ok := bodyParameterSlot(sym); ok {
 		element, _, err := read.ReadExpressionPart(sym.DocName, spanNode{span}, slot)
 		return element, err
@@ -297,6 +347,11 @@ func implicitRelationshipID(read ElementIDReader, idx *symbols.Index, sym *symbo
 		return "", true, nil
 	case symbols.ImplicitPortConjugation, symbols.ImplicitMetadataBodyRedefinition, symbols.ImplicitTypeArgumentTyping,
 		symbols.ImplicitShorthandReference:
+		if slot, ok := expressionPartSlot(rel.Owner); ok && rel.Form == symbols.ImplicitTypeArgumentTyping {
+			// The FeatureTyping of a type argument's parameter is minted under the parameter (`ft0`).
+			element, _, err := read.ReadExpressionPart(rel.Owner.DocName, rel.Owner.Expr.Owner.Decl, slot+".ft0")
+			return element, true, err
+		}
 		if flow, slot, ok := flowEndFeatureSlot(rel.Owner); ok && rel.Form != symbols.ImplicitShorthandReference {
 			// The Redefinition the ReferenceUsage a flow's end owns states is minted under it (`rd0`).
 			element, _, err := read.ReadExpressionPart(rel.Owner.DocName, flow, slot+".rd0")
@@ -326,6 +381,14 @@ func implicitMembershipID(read ElementIDReader, idx *symbols.Index, member *symb
 	if flow, slot, ok := flowEndFeatureSlot(member); ok {
 		// The ReferenceUsage a flow's end owns is minted under the end with its FeatureMembership (`_pff_om`).
 		_, membership, err := read.ReadExpressionPart(member.DocName, flow, slot)
+		return membership, true, err
+	}
+	if statement, slot, ok := nodeParameterSlot(member); ok {
+		_, membership, err := read.ReadExpressionPart(member.DocName, statement, slot)
+		return membership, true, err
+	}
+	if semantics.IsLoopVariable(member) {
+		_, membership, err := read.ReadExpressionPart(member.DocName, member.Decl, loopVariableSlot)
 		return membership, true, err
 	}
 	if span, slot, ok := bodyParameterSlot(member); ok {
@@ -358,20 +421,21 @@ func implicitMembershipID(read ElementIDReader, idx *symbols.Index, member *symb
 // featureChainingID reads the elementId of the FeatureChaining rel records under the chain
 // Feature that owns it; empty for a chain the conversion never writes.
 func featureChainingID(read ElementIDReader, rel *symbols.ImplicitRelationship) (string, error) {
+	slot := "chain." + rel.Slot
 	if chain := rel.Owner; chain != nil && chain.Expr != nil && chain.Expr.Owner != nil {
 		element, _, err := read.ReadExpressionPart(chain.DocName, chain.Expr.Owner.Decl, chain.Expr.Slot+"."+rel.Slot)
 		return element, err
 	}
 	if end, ok := connectorEndChain(rel.Owner); ok {
-		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, end, "chain."+rel.Slot)
+		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, end, slot)
 		return element, err
 	}
 	if prefix, ok := flowEndChain(rel.Owner); ok {
-		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, prefix, "chain."+rel.Slot)
+		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, prefix, slot)
 		return element, err
 	}
 	if target, ok := headClauseChain(rel.Owner); ok {
-		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, target, "chain."+rel.Slot)
+		element, _, err := read.ReadExpressionPart(rel.Owner.DocName, target, slot)
 		return element, err
 	}
 	return "", nil

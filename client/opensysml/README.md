@@ -164,6 +164,13 @@ inputs and declines. Objects are `InstanceID` handles that `Feature`,
 `SetFeature`, `Accepts`, `Send` and `Perform` take, and `Evaluate` reads them
 where an expression names one.
 
+The calls that run the model also come bound to a context: `InstantiateContext`,
+`FeatureContext`, `SetFeatureContext`, `EvaluateContext`, `AcceptsContext`,
+`SendContext`, `AdvanceContext` and `PerformContext`. When the context ends, a
+run under way stops at its next step and a call still waiting behind another
+gives up; either answers `CodeCanceled` or `CodeDeadlineExceeded`, and the
+session keeps what the stopped run had done and answers later calls.
+
 A `Session` is not part of the `Client` interface, on purpose. `Client` is the
 set of RPCs the service answers, and `New` and `Dial` are held to identical
 answers by the conformance suite; a session is state the engine holds between
@@ -443,7 +450,13 @@ done is refused with `CodeCanceled` or `CodeDeadlineExceeded`; a context that
 ends while a call is running withholds the answer the same way. What the engine
 does with the work depends on the call: a parse (`ParseSource`, `ParseFile`,
 `ParseDocuments`) and a conversion of a model of several documents stop at their
-next document or analysis pass and cache nothing, the runs, sweeps, checks and
+next document or analysis pass and cache nothing, a query (`Query`,
+`RunDocumentQuery`, the queries of `RenderDocument`) stops within a few hundred
+elements or rows, a render (`RenderView`, `RenderDocument`, `ExportGraphs`)
+stops between its phases, a
+migration (`Migrate`) stops between its phases, `Instantiate` stops at the next
+object it would make and keeps none, `InstancePaths` stops within a few hundred
+objects, `ElementProperties` stops before or after reading, the runs, sweeps, checks and
 explorations stop between runs, and any other call — like a service answering a
 caller who stopped listening — still runs to its end. For those a deadline
 bounds how long a caller waits, not how long the engine works.
@@ -475,7 +488,12 @@ encoding time on large responses and is a debugging affordance, per
 machines reach requires a bearer token, which `WithToken` sends as
 `Authorization: Bearer` on every call; without it `Dial` reads
 `$OPENSYSML_GRPC_TOKEN` (`TokenEnv`), and a call without the right token fails
-with `CodeUnauthenticated`. This package never spawns a
+with `CodeUnauthenticated`. `Dial` sends the token over `https`, and over
+`http` to this machine only: an `http` address other machines reach is refused
+with `CodeInvalidArgument` while a token is set, unless
+`WithInsecureTokenTransport` accepts it for a proxy or tunnel that encrypts the
+connection, as `sysml-grpc -allow-insecure-token-transport` does on the serving
+side. This package never spawns a
 service: a Go process that wants the engine in-process uses `New`, which is
 strictly better than a private child — the child's entire job would be to serve
 the code `New` already calls.

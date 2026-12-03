@@ -39,8 +39,18 @@ func (s *Service) GetElementProperties(ctx context.Context, req *pb.GetElementPr
 			return nil, statusError(connect.CodeInvalidArgument, "a property name is empty")
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The reader is built once for every call on the model, so it is not abandoned midway.
 	reader := cached.elementReader()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resp := s.elementProperties(reader, req)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resp.ExcludedDocuments = reader.exclusions
 	return resp, nil
 }
@@ -55,7 +65,9 @@ func (s *Service) elementProperties(reader *elementReader, req *pb.GetElementPro
 		if excluded := reader.excluded[sym.DocName]; excluded != nil {
 			return &pb.GetElementPropertiesResponse{Error: excluded.Error}
 		}
-		return reader.read(sym, req.Properties)
+		if sym, ok = reader.held(sym); ok && !reader.model.Index.Library(sym) {
+			return reader.read(sym, req.Properties)
+		}
 	}
 	id := req.ElementId
 	if ok && sym.Named() {
@@ -136,6 +148,13 @@ type elementReader struct {
 	idsRefusal error
 	addresses  map[*symbols.Symbol]string
 	bySymbol   map[string]*symbols.Symbol
+	// anonymous keeps what anonymousMember derived, a refusal included.
+	anonymous map[*symbols.Symbol]anonymousLookup
+}
+
+type anonymousLookup struct {
+	member identity.AnonymousMember
+	ok     bool
 }
 
 // elementReader is the model's symbol-backed property reader, built on first use.
@@ -249,7 +268,51 @@ func (r *elementReader) lookupNamed(name string, resolve func(string) []*symbols
 	if syms := r.model.LookupNamedMember(name); len(syms) > 0 {
 		return r.readable(syms), true, true
 	}
+	if parameter := r.statedParameter(name); parameter != nil {
+		return parameter, true, true
+	}
 	return nil, false, false
+}
+
+// statedParameter is the parameter an action's notation states under name where no member lookup reaches
+// it: a `for` loop's variable, declared in the loop's body, or an assignment's target.
+func (r *elementReader) statedParameter(name string) *symbols.Symbol {
+	segments := symbolfacts.NameSegments(name)
+	if len(segments) < 2 {
+		return nil
+	}
+	loop, variable := segments[len(segments)-2], segments[len(segments)-1]
+	// The loop is reached as a name reaches any member: declared, or inherited by the type the path names.
+	path := strings.Join(segments[:len(segments)-1], "::")
+	owners := r.model.Index.LookupQualified(path)
+	if len(owners) == 0 {
+		owners = r.model.LookupNamedMember(path)
+	}
+	if len(owners) == 0 {
+		// A segment that holds `::` is one segment only as the notation split it.
+		owners = r.model.ResolveMemberSegments(segments[:len(segments)-1])
+	}
+	if len(owners) != 1 || r.model.Index.Library(owners[0]) {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// The member walk splits a segment that holds `::`: the loop found must be the one the path names.
+	if !answersTo(r.semantics.NameSourceOf(owners[0]), loop) {
+		return nil
+	}
+	parameters, _ := r.semantics.ReflectiveElements(owners[0], "parameter")
+	for _, parameter := range parameters {
+		if answersTo(r.semantics.NameSourceOf(parameter), variable) {
+			return parameter
+		}
+	}
+	return nil
+}
+
+// answersTo reports whether name is the name or the short name source declares.
+func answersTo(source *symbols.Symbol, name string) bool {
+	return source != nil && (source.Named() && source.Name == name || source.ShortName != "" && source.ShortName == name)
 }
 
 // lookupID finds the element an id names: the id the API element form writes, else the id
@@ -388,6 +451,35 @@ func (r *elementReader) stepAddress(from metamodel.Element, siblings []metamodel
 		}
 	}
 	return ""
+}
+
+// held is the symbol the reader's own model holds for the element sym stands for, as a name resolves through the symbol
+// context's model; a parameter the form holds no element for reads as the feature it redefines, false when it redefines none.
+func (r *elementReader) held(sym *symbols.Symbol) (*symbols.Symbol, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for range maxPathDepth {
+		if sym.Expr == nil && sym.Named() {
+			return sym, true
+		}
+		sym = r.semantics.OwnNodeParameter(sym)
+		stated := r.semantics.NamedByNodeParameterRole(sym)
+		if id, ok := r.ids.Of(sym); ok {
+			// A parameter the form holds no element for shares its span, and so its id, with the expression it is bound to.
+			if held, ok := r.ids.Symbol(id); ok && !(stated && sym.Expr != nil && (held.Expr == nil || *held.Expr != *sym.Expr)) {
+				return held, true
+			}
+		}
+		if !stated {
+			return sym, true
+		}
+		redefined := r.semantics.ImpliedRedefinitions(sym)
+		if len(redefined) == 0 {
+			return sym, false
+		}
+		sym = redefined[0]
+	}
+	return sym, false
 }
 
 // read answers the properties of sym: the named ones, or every property its
@@ -562,7 +654,7 @@ func (r *elementReader) libraryMembershipRef(element metamodel.Element) (*pb.Ele
 	}
 	if library, ok := r.libraryCatalog().ElementForSymbol(membership.Member); ok && library != nil {
 		ref.Id = library.OwningMembershipID
-	} else if member, ok := identity.AnonymousMemberOf(r.semantics, r.libraryCatalog(), membership.Member); ok {
+	} else if member, ok := r.anonymousMember(membership.Member); ok {
 		ref.Id = member.OwningMembershipID
 		if member.MembershipMetaclass != "" {
 			ref.Metaclass = member.MembershipMetaclass
@@ -586,12 +678,26 @@ func (r *elementReader) libraryElementID(sym *symbols.Symbol) string {
 		if element, ok := r.libraryCatalog().ElementForSymbol(sym); ok && element != nil && element.ID != "" {
 			return element.ID
 		}
-		if member, ok := identity.AnonymousMemberOf(r.semantics, r.libraryCatalog(), sym); ok {
+		if member, ok := r.anonymousMember(sym); ok {
 			return member.ID
 		}
 		return r.semantics.QualifiedNameOf(sym)
 	}
 	return r.model.Index.GetFQN(sym)
+}
+
+// anonymousMember is identity.AnonymousMemberOf, derived once per symbol: placing a member walks
+// its owner's members, and every reference to an unnamed library member asks again.
+func (r *elementReader) anonymousMember(sym *symbols.Symbol) (identity.AnonymousMember, bool) {
+	if found, ok := r.anonymous[sym]; ok {
+		return found.member, found.ok
+	}
+	member, ok := identity.AnonymousMemberOf(r.semantics, r.libraryCatalog(), sym)
+	if r.anonymous == nil {
+		r.anonymous = map[*symbols.Symbol]anonymousLookup{}
+	}
+	r.anonymous[sym] = anonymousLookup{member: member, ok: ok}
+	return member, ok
 }
 
 func (r *elementReader) libraryCatalog() *identity.Catalog {
@@ -634,7 +740,7 @@ func (r *elementReader) libraryEffectiveQualifiedName(sym *symbols.Symbol) strin
 	name := r.semantics.EffectiveNameOf(sym)
 	owner := sym.Owner()
 	if name == "" || owner == nil {
-		if member, ok := identity.AnonymousMemberOf(r.semantics, r.libraryCatalog(), sym); ok {
+		if member, ok := r.anonymousMember(sym); ok {
 			return member.Path
 		}
 		return ""

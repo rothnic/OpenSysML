@@ -23,8 +23,8 @@ import (
 )
 
 // engineGzipBudget bounds the gzipped js sysml-engine the gate links (-trimpath, stripped, the library snapshot embedded, as every Makefile build target does):
-// 11,196,231 bytes under go1.27.4 on 2026-11-17 at develop 508d0fab4a, up from 11,107,033 on 2026-11-16 at f67172df95 and 11,031,341 on 2026-11-13.
-const engineGzipBudget = 11300000
+// 11,263,643 bytes under go1.27.4 on 2026-11-29 at develop 04dafbd118, up from 11,196,231 on 2026-11-17 at 508d0fab4a and 11,107,033 on 2026-11-16.
+const engineGzipBudget = 11700000
 
 func TestEngineDependencies(t *testing.T) {
 	const module = "github.com/Open-MBEE/OpenSysML"
@@ -361,7 +361,7 @@ func TestEngineWireParity(t *testing.T) {
 
 	// The equal cases: everything else the engine serves is byte-compatible in
 	// meaning, so both answers decode to the same JSON value.
-	equal := func(method string, params string, grpcOut []byte) {
+	equal := func(method, params string, grpcOut []byte) {
 		t.Helper()
 		engineOut := mustCall(t, eng, method, params)
 		var grpcJSON, engineJSON any

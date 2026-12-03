@@ -1,6 +1,8 @@
 package semantics
 
 import (
+	"slices"
+
 	"github.com/Open-MBEE/OpenSysML/internal/semantic/symbols"
 	"github.com/Open-MBEE/OpenSysML/internal/syntax/ast"
 )
@@ -12,6 +14,8 @@ const occurrenceSnapshotsFQN = "Occurrences::Occurrence::snapshots"
 type FeaturingType struct {
 	Type      *symbols.Symbol
 	Snapshots bool
+	// Variable is the variable feature whose FeatureMembership implies the snapshots feature.
+	Variable *symbols.Symbol
 }
 
 // IsAnything reports whether t is Base::Anything, the featuring type of a feature that has none.
@@ -29,7 +33,13 @@ func (m *Model) DerivedFeaturingTypes(feature *symbols.Symbol) []FeaturingType {
 	if cached, ok := m.derivedFeaturing[feature]; ok {
 		return cached
 	}
-	m.resolver.Enter()
+	// A connector's default reads its related features' featuring types, which may lead back here.
+	if depth := m.computingDerivedFeaturing[feature]; depth != 0 {
+		m.resolver.CutShort(depth)
+		return nil
+	}
+	m.computingDerivedFeaturing[feature] = m.resolver.Enter()
+	defer delete(m.computingDerivedFeaturing, feature)
 	out := m.derivedFeaturingTypes(feature, map[*symbols.Symbol]bool{})
 	// A derivation a resolution guard cut short is recomputed, not memoized.
 	if !m.resolver.Leave() {
@@ -41,7 +51,7 @@ func (m *Model) DerivedFeaturingTypes(feature *symbols.Symbol) []FeaturingType {
 }
 
 func (m *Model) derivedFeaturingTypes(feature *symbols.Symbol, deriving map[*symbols.Symbol]bool) []FeaturingType {
-	if feature == nil || !feature.IsFeature() || deriving[feature] {
+	if feature == nil || !(feature.IsFeature() || feature.Expr != nil) || deriving[feature] {
 		return nil
 	}
 	deriving[feature] = true
@@ -58,15 +68,8 @@ func (m *Model) derivedFeaturingTypes(feature *symbols.Symbol, deriving map[*sym
 	for _, declared := range m.FeaturingTypes(feature) {
 		add(m.plainFeaturingType(declared))
 	}
-	if owner := m.ownerOf(feature); owner != nil {
-		switch {
-		case IsVariant(feature) && IsVariation(owner):
-			for _, shared := range m.variantFeaturingTypes(feature, owner) {
-				add(m.plainFeaturingType(shared))
-			}
-		case m.ownedByFeatureMembership(owner, feature):
-			add(m.impliedFeaturingType(owner, m.FeatureIsVariable(feature)))
-		}
+	for _, implied := range m.impliedTypeFeaturings(feature, deriving) {
+		add(implied)
 	}
 	if chaining := m.ChainingFeatures(feature); len(chaining) > 0 {
 		for _, t := range m.derivedFeaturingTypes(chaining[0], deriving) {
@@ -74,6 +77,87 @@ func (m *Model) derivedFeaturingTypes(feature *symbols.Symbol, deriving map[*sym
 		}
 	}
 	return out
+}
+
+// impliedTypeFeaturings derives ImpliedTypeFeaturings beside the features being derived.
+func (m *Model) impliedTypeFeaturings(feature *symbols.Symbol, deriving map[*symbols.Symbol]bool) []FeaturingType {
+	if feature.Inclusion != nil {
+		return m.inclusionTypeFeaturings(feature)
+	}
+	owner := m.ownerOf(feature)
+	if feature.Expr != nil {
+		owner = feature.Expr.Owner
+	}
+	if owner == nil {
+		// The root namespace owns no feature through a FeatureMembership; a connector there has its default.
+		return m.impliedConnectorFeaturing(feature)
+	}
+	switch {
+	case m.owningEndOf(feature) != nil:
+		// KerML checkFeatureOwnedCrossFeatureTypeFeaturing: the types of the one other end; the
+		// Cartesian product of several other ends' types is not a type the model holds.
+		var out []FeaturingType
+		if others := m.otherEnds(owner); len(others) == 1 {
+			for _, t := range m.FeatureTypes(others[0]) {
+				if featuring := m.plainFeaturingType(t); featuring.Type != nil {
+					out = append(out, featuring)
+				}
+			}
+		}
+		return out
+	case m.nodeParameterOwner(feature) != nil || feature.Expr != nil && feature.Expr.Role == symbols.ExpressionAccess:
+		// KerML checkFeatureFeatureMembershipTypeFeaturing: a node owns its parameters, an assignment's target
+		// its access features; each may time vary, its owner being an occurrence (SysML 8.3.6.4 mayTimeVary).
+		timeVarying := feature.Kind != symbols.SymbolExpression && !m.isKerMLDoc(feature)
+		if feature.Expr != nil && feature.Expr.Role == symbols.ExpressionTransitionLink {
+			// A transition's transitionLink does not time vary (UsageMayTimeVary).
+			timeVarying = false
+		}
+		return []FeaturingType{m.impliedFeaturingType(owner, feature, timeVarying)}
+	case isExpressionParameterSymbol(feature):
+		// KerML checkFeatureFeatureMembershipTypeFeaturing: an expression owns its parameters.
+		return []FeaturingType{m.plainFeaturingType(owner)}
+	case feature.Kind == symbols.SymbolMultiplicity:
+		// KerML checkMultiplicityTypeFeaturing: a feature's multiplicity shares its featuring types.
+		return m.derivedFeaturingTypes(owner, deriving)
+	case feature.Expr != nil && feature.Expr.Role == symbols.ExpressionBound:
+		// KerML checkMultiplicityRangeExpressionTypeFeaturing: a bound shares its range's, and
+		// the bound of an owned cross feature's range its owning end's.
+		bounded := feature.Expr.Owner
+		if end := m.owningEndOf(m.ownerOf(bounded)); end != nil {
+			return m.derivedFeaturingTypes(end, deriving)
+		}
+		return m.impliedTypeFeaturings(bounded, deriving)
+	case feature.Expr != nil && (feature.Expr.Role == symbols.ExpressionValue || feature.Expr.Role == symbols.ExpressionArgument ||
+		feature.Expr.Role == symbols.ExpressionChangeWrapper):
+		// KerML checkExpressionTypeFeaturing: a value shares its featureWithValue's, an operand its parameter's,
+		// the wrapper of a change trigger's condition included.
+		return m.derivedFeaturingTypes(owner, deriving)
+	case IsVariant(feature) && IsVariation(owner):
+		// SysML checkUsageVariationUsageTypeFeaturing: a variant shares its variation usage's.
+		if !m.reflectiveMetaclassConforms(owner, "Usage") {
+			return nil
+		}
+		return m.derivedFeaturingTypes(owner, deriving)
+	case m.OwningType(feature) == nil && m.reflectiveMetaclassConforms(feature, "Connector"):
+		return m.impliedConnectorFeaturing(feature)
+	case m.ownedByFeatureMembership(owner, feature):
+		// KerML checkFeatureFeatureMembershipTypeFeaturing.
+		return []FeaturingType{m.impliedFeaturingType(owner, feature, m.FeatureIsVariable(feature))}
+	}
+	return nil
+}
+
+// impliedConnectorFeaturing returns the default featuring type of a connector no type owns and
+// no clause features (KerML checkConnectorTypeFeaturing).
+func (m *Model) impliedConnectorFeaturing(feature *symbols.Symbol) []FeaturingType {
+	if m.OwningType(feature) != nil || len(m.FeaturingTypes(feature)) != 0 || !m.reflectiveMetaclassConforms(feature, "Connector") {
+		return nil
+	}
+	if featuring := m.connectorDefaultFeaturingType(feature); featuring.Type != nil {
+		return []FeaturingType{featuring}
+	}
+	return nil
 }
 
 // OwningType derives Feature::owningType: the type owning feature through a FeatureMembership.
@@ -132,14 +216,14 @@ func (m *Model) plainFeaturingType(t *symbols.Symbol) FeaturingType {
 
 // impliedFeaturingType is the featuring type a FeatureMembership in owner implies: owner, or the
 // feature of owner's snapshots for a variable feature (KerML 1.1 §8.3.3.3.4 Feature::isFeaturingType).
-func (m *Model) impliedFeaturingType(owner *symbols.Symbol, variable bool) FeaturingType {
+func (m *Model) impliedFeaturingType(owner, feature *symbols.Symbol, variable bool) FeaturingType {
 	if !variable {
 		return m.plainFeaturingType(owner)
 	}
 	if snapshots := m.occurrenceSnapshots(); snapshots != nil && symbols.SameElement(m.ownerOf(snapshots), owner) {
 		return FeaturingType{Type: snapshots}
 	}
-	return FeaturingType{Type: owner, Snapshots: true}
+	return FeaturingType{Type: owner, Snapshots: true, Variable: feature}
 }
 
 func (m *Model) occurrenceSnapshots() *symbols.Symbol {
@@ -377,4 +461,44 @@ func withAnything(types []FeaturingType) []FeaturingType {
 		}
 	}
 	return append(types[:len(types):len(types)], FeaturingType{})
+}
+
+// otherEnds returns the ends of end's owning type, inherited ones included, other than end itself.
+func (m *Model) otherEnds(end *symbols.Symbol) []*symbols.Symbol {
+	return slices.DeleteFunc(slices.Clone(m.endsOf(m.ownerOf(end))), func(other *symbols.Symbol) bool {
+		return other == end
+	})
+}
+
+// connectorDefaultFeaturingType derives Connector::defaultFeaturingType (KerML 1.1 §8.3.4.5.3
+// deriveConnectorDefaultFeaturingType): the innermost featuring type every related feature is featured within.
+func (m *Model) connectorDefaultFeaturingType(connector *symbols.Symbol) FeaturingType {
+	var related []FeaturingType
+	for _, feature := range m.ConnectorRelatedFeaturesByEnd(connector) {
+		if feature != nil {
+			related = append(related, FeaturingType{Type: feature})
+		}
+	}
+	access := m.featureAccess()
+	var common []FeaturingType
+	for _, feature := range related {
+		for _, t := range access.allFeaturingTypes(feature) {
+			if t.Type == nil || slices.ContainsFunc(common, func(have FeaturingType) bool { return sameFeaturingType(have, t) }) {
+				continue
+			}
+			if !slices.ContainsFunc(related, func(f FeaturingType) bool { return !access.featuredWithin(f, t) }) {
+				common = append(common, t)
+			}
+		}
+	}
+	for _, t := range common {
+		inner := slices.ContainsFunc(common, func(other FeaturingType) bool {
+			return !sameFeaturingType(other, t) && isFeatureType(other) &&
+				slices.ContainsFunc(access.allFeaturingTypes(other), func(outer FeaturingType) bool { return sameFeaturingType(outer, t) })
+		})
+		if !inner {
+			return t
+		}
+	}
+	return FeaturingType{}
 }
